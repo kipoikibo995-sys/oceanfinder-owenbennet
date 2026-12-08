@@ -1,22 +1,56 @@
 #!/usr/bin/env node
-// One-time setup: installs the engine's packages (playwright-core, no browser download) and checks for Chrome/Edge.
-// Prints "READY" when everything is in place, or "ERROR ...".
-const fs = require('fs'), path = require('path'), { execSync } = require('child_process');
-const ENGINE = path.join(__dirname, '..', 'engine');
+// First-run setup: research engine packages (playwright-core, no browser download), the office terminal, Chrome check.
+// Safe to run again (skips what's done). Prints "setup: READY" when everything is in place, or "setup: ERROR ...".
+// Lines "@@ <percent>|<title>|<detail>" drive the setup window (bin/start.ps1, bin/start.sh).
+const fs = require('fs'), path = require('path'), os = require('os');
+const { execSync } = require('child_process');
+const ROOT = path.resolve(__dirname, '..'), ENGINE = path.join(ROOT, 'engine'), OFFICE = path.join(ROOT, 'office');
+const HOME = process.env.OCEANFINDER_HOME || path.join(os.homedir(), '.oceanfinder');
+const READY = path.join(HOME, 'ready.json');
+const log = m => console.log('setup: ' + m);
+const step = (pct, title, detail = '') => console.log(`@@ ${pct}|${title}|${detail}`);
+// tool installs are noisy: their output goes to a log file, the window only shows friendly steps
+const LOGFILE = path.join(HOME, 'setup.log');
+const quiet = () => { fs.mkdirSync(HOME, { recursive: true }); const fd = fs.openSync(LOGFILE, 'a'); return ['ignore', fd, fd]; };
+
+function findBrowser() {
+  const c = [process.env.OCEANFINDER_CHROME, '/opt/pw-browsers/chromium',
+    'C:/Program Files/Google/Chrome/Application/chrome.exe', 'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe',
+    path.join(process.env.LOCALAPPDATA || '', 'Google/Chrome/Application/chrome.exe'),
+    'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe', 'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
+    '/Applications/Google Chrome.app', '/Applications/Microsoft Edge.app',
+    '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/microsoft-edge'];
+  return c.filter(Boolean).find(p => fs.existsSync(p));
+}
+
+// node setup.js --chrome-profile "<name>"   remember the customer's Chrome profile (the one the office is open in,
+// where they are signed in to Pinterest, Etsy…): the Trend Scout reads sign-in sites there through Claude in Chrome.
+const CONFIG = path.join(HOME, 'config.json'), conf = () => { try { return JSON.parse(fs.readFileSync(CONFIG, 'utf8')); } catch { return {}; } };
+{ const i = process.argv.indexOf('--chrome-profile'); if (i > 0) { fs.mkdirSync(HOME, { recursive: true }); fs.writeFileSync(CONFIG, JSON.stringify({ ...conf(), chromeProfile: String(process.argv[i + 1] || '').trim() }, null, 2)); log('CHROME PROFILE ' + conf().chromeProfile); process.exit(0); } }
 try {
-  if (!fs.existsSync(path.join(ENGINE, 'node_modules', 'playwright-core'))) {
-    console.log('setup: installing engine packages (one time)…');
-    execSync('npm install --omit=dev --no-audit --no-fund', { cwd: ENGINE, stdio: 'inherit' });
+  const [maj, min] = process.versions.node.split('.').map(Number);
+  if (maj < 22 || (maj === 22 && min < 12)) { log(`ERROR Node ${process.versions.node} is too old; need Node 22.12+ (https://nodejs.org)`); process.exit(2); }
+  fs.mkdirSync(HOME, { recursive: true });
+
+  if (Object.keys(require(path.join(ENGINE, 'package.json')).dependencies).some(d => !fs.existsSync(path.join(ENGINE, 'node_modules', d)))) {
+    step(40, 'Installing the research tools', 'One time, about a minute');
+    execSync('npm install --omit=dev --no-audit --no-fund --loglevel=error', { cwd: ENGINE, stdio: quiet(), windowsHide: true, env: { ...process.env, PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1' } });
+  } else step(60, 'Research tools ready', '');
+
+  // office terminal (lets the office run Claude Code in a window): node-pty ships prebuilt binaries for Windows/macOS
+  if (fs.existsSync(path.join(OFFICE, 'dist')) && !fs.existsSync(path.join(OFFICE, 'node_modules', 'node-pty'))) {
+    step(65, 'Setting up your office', 'One time');
+    const pty = process.platform === 'linux' ? 'node-pty@npm:@lydell/node-pty@1.2.0-beta.18' : 'node-pty@1.1.0';
+    try { execSync(`npm install --no-save --no-audit --no-fund --loglevel=error ${pty} @xterm/headless@6.0.0 @xterm/addon-serialize@0.14.0`, { cwd: OFFICE, stdio: quiet(), windowsHide: true }); }
+    catch { log('WARN office terminal unavailable (you can still use Claude Code directly)'); }
+  } else step(85, 'Office ready', '');
+
+  step(92, 'Checking your browser', 'The team reads Amazon with Chrome or Edge');
+  if (!findBrowser()) {
+    log('ERROR Google Chrome (or Microsoft Edge) is needed: install it, or set OCEANFINDER_CHROME to its path.');
+    step('error', 'Please install Google Chrome', 'The research team reads Amazon with Chrome or Edge.'); process.exit(1);
   }
-  const { chromium } = require(path.join(ENGINE, 'node_modules', 'playwright-core'));
-  const candidates = [process.env.OCEANFINDER_CHROME, '/opt/pw-browsers/chromium'].filter(Boolean);
-  let ok = candidates.some(p => fs.existsSync(p));
-  if (!ok) {
-    const win = ['C:/Program Files/Google/Chrome/Application/chrome.exe', 'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe', 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'];
-    const mac = ['/Applications/Google Chrome.app', '/Applications/Microsoft Edge.app'];
-    const lin = ['/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/microsoft-edge'];
-    ok = [...win, ...mac, ...lin].some(p => fs.existsSync(p));
-  }
-  if (!ok) { console.log('ERROR Google Chrome (or Microsoft Edge) is needed: install it, or set OCEANFINDER_CHROME to its path.'); process.exitCode = 1; }
-  else console.log('READY');
-} catch (e) { console.log('ERROR ' + e.message); process.exitCode = 1; }
+  fs.writeFileSync(READY, JSON.stringify({ at: new Date().toISOString(), root: ROOT, browserOk: true }, null, 2));
+  if (conf().chromeProfile) log('CHROME PROFILE ' + conf().chromeProfile);
+  log('READY');
+} catch (e) { log('ERROR ' + e.message); step('error', 'Setup could not finish', e.message); process.exit(1); }

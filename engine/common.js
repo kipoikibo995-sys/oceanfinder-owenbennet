@@ -5,6 +5,30 @@ const HOME = process.env.OCEANFINDER_HOME || path.join(os.homedir(), '.oceanfind
 const CONFIG = path.join(HOME, 'config.json');
 const DEFAULT_STUDIO = path.join(os.homedir(), 'Documents', 'OceanFinder');
 
+// Activity log: every engine command (what was run, what it printed, how it ended, how long it took) goes to
+// ~/.oceanfinder/logs/YYYY-MM-DD.log, so a research that went wrong can be checked afterwards. Kept 30 days.
+// OCEANFINDER_LOG=0 turns it off. Logging must never break a command: every step is best effort.
+const LOG_DIR = path.join(HOME, 'logs');
+(function activityLog() {
+  if (process.env.OCEANFINDER_LOG === '0' || !require.main) return;
+  try {
+    fs.mkdirSync(LOG_DIR, { recursive: true });
+    const pad = n => String(n).padStart(2, '0'), now = () => new Date();
+    const d0 = now(), day = `${d0.getFullYear()}-${pad(d0.getMonth() + 1)}-${pad(d0.getDate())}`, file = path.join(LOG_DIR, day + '.log');
+    const name = path.basename(require.main.filename, '.js'), t0 = Date.now(), id = process.pid;
+    const put = line => { try { fs.appendFileSync(file, `${pad(now().getHours())}:${pad(now().getMinutes())}:${pad(now().getSeconds())} [${name} ${id}] ${String(line).slice(0, 600)}\n`); } catch {} };
+    put('START ' + process.argv.slice(2).map(a => (/\s/.test(a) ? JSON.stringify(a) : a)).join(' '));
+    for (const k of ['log', 'error', 'warn']) {
+      const orig = console[k].bind(console);
+      console[k] = (...a) => { orig(...a); for (const l of a.map(String).join(' ').split('\n').slice(0, 40)) if (l.trim()) put((k === 'log' ? '' : k.toUpperCase() + ' ') + l); };
+    }
+    process.on('uncaughtException', e => { put('CRASH ' + (e && e.stack || e)); console.error(e); process.exit(1); });
+    process.on('exit', code => put(`END code=${code} ${((Date.now() - t0) / 1000).toFixed(1)}s`));
+    // old days out (once per command is cheap: a handful of files)
+    for (const f of fs.readdirSync(LOG_DIR)) if (/^\d{4}-\d{2}-\d{2}\.log$/.test(f) && Date.now() - new Date(f.slice(0, 10)).getTime() > 30 * 864e5) { try { fs.unlinkSync(path.join(LOG_DIR, f)); } catch {} }
+  } catch {}
+})();
+
 // domain, currency, Books department node, sales-curve multiplier (US = 1)
 const MARKETS = {
   us: { domain: 'www.amazon.com', cur: 'USD', sym: '$', books: 'stripbooks', kindle: 'digital-text', mult: 1 },
@@ -13,11 +37,32 @@ const MARKETS = {
   fr: { domain: 'www.amazon.fr', cur: 'EUR', sym: '€', books: 'stripbooks', kindle: 'digital-text', mult: 0.12 },
   it: { domain: 'www.amazon.it', cur: 'EUR', sym: '€', books: 'stripbooks', kindle: 'digital-text', mult: 0.1 },
   es: { domain: 'www.amazon.es', cur: 'EUR', sym: '€', books: 'stripbooks', kindle: 'digital-text', mult: 0.1 },
-  ca: { domain: 'www.amazon.ca', cur: 'CAD', sym: 'C$', books: 'stripbooks', kindle: 'digital-text', mult: 0.12 },
-  au: { domain: 'www.amazon.com.au', cur: 'AUD', sym: 'A$', books: 'stripbooks', kindle: 'digital-text', mult: 0.06 },
-  jp: { domain: 'www.amazon.co.jp', cur: 'JPY', sym: '¥', books: 'stripbooks', kindle: 'digital-text', mult: 0.15 },
+  ca: { domain: 'www.amazon.ca', cur: 'CAD', sym: 'C$', psym: ['$', 'CAD'], books: 'stripbooks', kindle: 'digital-text', mult: 0.12 },
+  au: { domain: 'www.amazon.com.au', cur: 'AUD', sym: 'A$', psym: ['$', 'AUD'], books: 'stripbooks', kindle: 'digital-text', mult: 0.06 },
+  jp: { domain: 'www.amazon.co.jp', cur: 'JPY', sym: '¥', psym: ['¥', '￥', 'JPY'], books: 'stripbooks', kindle: 'digital-text', mult: 0.15 },
   nl: { domain: 'www.amazon.nl', cur: 'EUR', sym: '€', books: 'stripbooks', kindle: 'digital-text', mult: 0.04 },
 };
+// Marketplaces a customer may research: each one was scanned for real and its ranks, dates, pages and prices checked.
+// The others stay in the table (their numbers are right) but are not offered until they pass the same check.
+const READY = ['us', 'uk', 'de', 'fr', 'it', 'es', 'nl', 'ca', 'au']; // scanned and checked 2026-12-07; Japan (jp) is not: its pages and KDP rules are untested
+const marketReady = id => READY.includes(String(id || 'us').toLowerCase()) || process.env.OCEANFINDER_ALL_MARKETS === '1';
+// "15. März 2024", "15 mars 2024", "15 de marzo de 2024", "15 maart 2024", "2024/3/15" -> "2024-03-15" (English dates are left as they are)
+const MONTHS = { jan: 1, ene: 1, gen: 1, feb: 2, fev: 2, 'fév': 2, mar: 3, 'mär': 3, mrt: 3, maa: 3, apr: 4, abr: 4, avr: 4, may: 5, mai: 5, mag: 5, mei: 5, jun: 6, giu: 6, jui: 6, jul: 7, lug: 7, aug: 8, ago: 8, 'aoû': 8, aou: 8, sep: 9, set: 9, oct: 10, okt: 10, ott: 10, nov: 11, dec: 12, dez: 12, dic: 12, 'déc': 12 };
+function isoDate(s) {
+  s = String(s || '').trim(); if (!s) return s;
+  let m = /(\d{4})[\/年.-]\s?(\d{1,2})[\/月.-]\s?(\d{1,2})/.exec(s);
+  if (m) return `${m[1]}-${String(m[2]).padStart(2, '0')}-${String(m[3]).padStart(2, '0')}`;
+  m = /(\d{1,2})\.?\s+(?:de\s+)?([a-zà-ÿ]+)\.?\s+(?:de\s+)?(\d{4})/i.exec(s);
+  if (m) { const w = m[2].toLowerCase(), mo = /^juil/.test(w) ? 7 : /^juin/.test(w) ? 6 : MONTHS[w.slice(0, 3)]; if (mo) return `${m[3]}-${String(mo).padStart(2, '0')}-${String(m[1]).padStart(2, '0')}`; }
+  return s;
+}
+// a count shown on a page: "1,234", "1.234" (German), "1 234" (French), "(1.2K)" -> a whole number
+function count(s) {
+  s = String(s == null ? '' : s); const k = /([\d.,]+)\s*k\b/i.exec(s);
+  if (k) return Math.round(parseFloat(k[1].replace(',', '.')) * 1000);
+  const d = (s.match(/\d[\d.,\s\u00a0\u202f]*/) || [''])[0].replace(/\D/g, '');
+  return d ? +d : null;
+}
 const market = id => MARKETS[(id || 'us').toLowerCase()] || (() => { throw new Error('unknown marketplace ' + id + ' (use ' + Object.keys(MARKETS).join(', ') + ')'); })();
 
 const readJ = (f, d = null) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return d; } };
@@ -45,26 +90,145 @@ function toCsv(rows, cols) {
 }
 
 // The customer's own Chrome/Edge with OceanFinder's own profile (so Amazon sees a normal browser, cookies stay between runs).
-async function launch({ headless = process.env.OCEANFINDER_HEADLESS !== '0' } = {}) {
+/** Where Chrome or Edge is installed (for opening private windows for the customer). */
+function browserExe() {
+  const c = [process.env.OCEANFINDER_CHROME,
+    'C:/Program Files/Google/Chrome/Application/chrome.exe', 'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe',
+    path.join(process.env.LOCALAPPDATA || '', 'Google/Chrome/Application/chrome.exe'),
+    'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe', 'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+    '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/microsoft-edge'];
+  return c.filter(Boolean).find(f => fs.existsSync(f));
+}
+
+// The team's browser is a normal browser with its own kept profile (~/.oceanfinder/browser-profile): cookies, sign-ins
+// and solved robot checks stay between runs, so sites that want a login or a captcha are asked only once.
+// Several teammates work at the same time and Chrome allows one window per profile, so a teammate who finds the
+// profile busy takes the next one (browser-profile-2, -3…), kept too. OCEANFINDER_INCOGNITO=1 = empty profile every time.
+const MINE = new Set(); // profiles this process already has a window on, or found in use by a Chrome we did not start
+function takeProfile() {
+  for (let n = 1; n <= 8; n++) {
+    const dir = path.join(HOME, 'browser-profile' + (n > 1 ? '-' + n : '')), lock = path.join(dir, '.oceanfinder-lock');
+    fs.mkdirSync(dir, { recursive: true });
+    const pid = +(() => { try { return fs.readFileSync(lock, 'utf8'); } catch { return 0; } })();
+    if (MINE.has(dir)) continue;
+    let busy = false; if (pid && pid !== process.pid) { try { process.kill(pid, 0); busy = true; } catch {} }
+    if (busy) continue;
+    try { fs.writeFileSync(lock, String(process.pid)); } catch {}
+    MINE.add(dir);
+    return { dir, free: () => { MINE.delete(dir); try { if (+fs.readFileSync(lock, 'utf8') === process.pid) fs.unlinkSync(lock); } catch {} } };
+  }
+  return null;
+}
+// The window is VISIBLE by default: the customer watches the team work (and can solve a robot check on the spot),
+// and sites trust a real window more than a hidden one. OCEANFINDER_HEADLESS=1 hides it.
+const HEADLESS = process.env.OCEANFINDER_HEADLESS === '1';
+// ONE Chrome window for the whole team: every teammate works in a tab of its own, at the same time (Amazon in one tab,
+// Pinterest in another, Google Trends in a third…). One window = one profile (a sign-in or a solved robot check serves
+// everybody) and far less memory than a window per teammate. The first teammate starts Chrome, the others join it;
+// the last one out closes it. Anything going wrong here falls back to a window of one's own (launchOwn).
+const PORT = +process.env.OCEANFINDER_PORT || 9333;
+const sharedUp = async () => { try { return (await fetch(`http://127.0.0.1:${PORT}/json/version`, { signal: AbortSignal.timeout(1500) })).ok; } catch { return false; } };
+async function launchShared() {
   const { chromium } = require('playwright-core');
-  const dir = path.join(HOME, 'browser-profile'); fs.mkdirSync(dir, { recursive: true });
+  let started = false;
+  if (!(await sharedUp())) {
+    const lock = path.join(HOME, 'browser.starting');
+    try { if (Date.now() - fs.statSync(lock).mtimeMs > 30000) fs.unlinkSync(lock); } catch {}
+    try { fs.mkdirSync(HOME, { recursive: true }); fs.writeFileSync(lock, String(process.pid), { flag: 'wx' }); started = true; } catch {}
+    if (started) {
+      const exe = browserExe(), dir = path.join(HOME, 'browser-profile');
+      if (!exe) { try { fs.unlinkSync(lock); } catch {} return null; }
+      fs.mkdirSync(dir, { recursive: true });
+      require('child_process').spawn(exe, [`--remote-debugging-port=${PORT}`, `--user-data-dir=${dir}`, '--no-first-run', '--no-default-browser-check', '--lang=en-US', '--window-size=1400,950',
+        '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows', 'about:blank'],
+        { detached: true, stdio: 'ignore' }).unref();
+    }
+    for (let i = 0; i < 40 && !(await sharedUp()); i++) await sleep(500);
+    if (started) { try { fs.unlinkSync(lock); } catch {} }
+    if (!(await sharedUp())) return null;
+  }
+  const browser = await chromium.connectOverCDP(`http://127.0.0.1:${PORT}`);
+  const ctx = browser.contexts()[0];
+  if (!ctx) { await browser.close().catch(() => {}); return null; }
+  await require('./human').install(ctx);
+  const mine = new Set(), own = pg => { mine.add(pg); pg.on('close', () => mine.delete(pg)); return pg; };
+  let blank = started ? ctx.pages().find(pg => pg.url() === 'about:blank') : null; // the tab Chrome opened with: the starter's first tab
+  return {
+    shared: true, own,
+    pages: () => [...mine],
+    newPage: async () => { if (blank && !blank.isClosed()) { const b = blank; blank = null; return own(b); } return own(await ctx.newPage()); },
+    waitForEvent: (n, o) => ctx.waitForEvent(n, o), // a new tab is NOT ours until the caller has checked it (own)
+    addCookies: c => ctx.addCookies(c), addInitScript: f => ctx.addInitScript(f), on: () => {},
+    close: async () => {
+      for (const pg of [...mine]) await pg.close().catch(() => {});
+      // nobody else at work (only empty tabs left): close the window
+      if (!ctx.pages().some(pg => !/^(about:blank|chrome:\/\/newtab\/?)$/.test(pg.url()))) { try { await (await browser.newBrowserCDPSession()).send('Browser.close'); } catch {} }
+      await browser.close().catch(() => {});
+    },
+  };
+}
+async function launch(o = {}) {
+  const headless = o.headless === undefined ? HEADLESS : o.headless, incognito = o.incognito === undefined ? process.env.OCEANFINDER_INCOGNITO === '1' : o.incognito;
+  if (!headless && !incognito && process.env.OCEANFINDER_SHARED !== '0') {
+    try { const c = await launchShared(); if (c) return c; } catch {}
+  }
+  return launchOwn({ headless, incognito });
+}
+async function launchOwn({ headless = HEADLESS, incognito = process.env.OCEANFINDER_INCOGNITO === '1' } = {}) {
+  const { chromium } = require('playwright-core');
   const tries = [];
   if (process.env.OCEANFINDER_CHROME) tries.push({ executablePath: process.env.OCEANFINDER_CHROME });
   tries.push({ channel: 'chrome' }, { channel: 'msedge' });
   for (const p of ['/opt/pw-browsers/chromium', '/usr/bin/chromium', '/usr/bin/chromium-browser']) if (fs.existsSync(p)) tries.push({ executablePath: p });
   let last;
-  for (const o of tries) {
-    try {
-      return await chromium.launchPersistentContext(dir, { headless, viewport: { width: 1366, height: 900 }, locale: 'en-US', args: ['--disable-blink-features=AutomationControlled'], ...o });
-    } catch (e) { last = e; }
+  // A kept profile that turns out to be open in a Chrome window already (left from an earlier run): take the next one.
+  for (let turn = 0; turn < 9; turn++) {
+    const kept = incognito ? null : takeProfile();
+    if (!kept) incognito = true;
+    const dir = kept ? kept.dir : fs.mkdtempSync(path.join(os.tmpdir(), 'oceanfinder-private-'));
+    fs.mkdirSync(dir, { recursive: true });
+    const wipe = () => { if (kept) kept.free(); else { try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); } catch {} } };
+    let inUse = false;
+    for (const o of tries) {
+      try {
+        const ctx = await chromium.launchPersistentContext(dir, { headless, viewport: { width: 1366, height: 900 }, locale: 'en-US', ...o });
+        ctx.on('close', () => setTimeout(wipe, 500));
+        await require('./human').install(ctx);
+        process.on('exit', wipe);
+        return ctx;
+      } catch (e) { last = e; if (/existing browser session|already in use/i.test(e.message)) { inUse = true; break; } }
+    }
+    if (kept && inUse) { try { fs.unlinkSync(path.join(dir, '.oceanfinder-lock')); } catch {} continue; } // stays in MINE: not tried again
+    wipe();
+    break;
   }
   throw new Error('No Chrome/Edge found. Install Google Chrome or set OCEANFINDER_CHROME. ' + (last && last.message.split('\n')[0]));
 }
 
+// Anti-spam pacing for Amazon. A site sees one visitor: pages one after the other in the same tab, a human pause
+// between them, a longer rest every few pages, and never two bursts back to back (the end of the last Amazon job is
+// remembered in ~/.oceanfinder/amazon-pace.json, the next job waits until 45 seconds have passed).
+const PACE = path.join(HOME, 'amazon-pace.json');
+async function amazonGate(tag = 'scan') {
+  const last = (readJ(PACE, {}).last) || 0, wait = 45000 - (Date.now() - last);
+  if (wait > 1000 && wait <= 45000) { say(tag, `resting ${Math.round(wait / 1000)} seconds before visiting Amazon again (anti-spam)`); await sleep(wait); }
+}
+const amazonDone = () => { try { writeJ(PACE, { last: Date.now() }); } catch {} };
+/** Pause after page number k of a series: the hand keeps moving 2.5–6 s, and a 12–22 s rest every 8 pages. */
+async function humanPause(page, k) {
+  const H = require('./human');
+  await H.wander(page, 2500 + Math.random() * 3500);
+  if (k % 8 === 0) await H.wander(page, 12000 + Math.random() * 10000);
+}
+const SORRY = /sorry|something went wrong|tut uns leid|d[ée]sol[ée]|toutes nos excuses|une erreur|lo sentimos|spiacenti|ci dispiace|het spijt ons|申し訳/i; // "Tut uns Leid!", "Désolé", "Lo sentimos"…
+const sorry = async page => SORRY.test(await page.title().catch(() => ''));
+
 // Amazon showed a robot check page?
 async function blocked(page) {
+  if (await sorry(page)) return false; // Amazon's own error page ("Sorry", "Tut uns Leid"): it passes by itself, nothing to solve
   const t = (await page.title().catch(() => '')) + ' ' + (await page.content().catch(() => '')).slice(0, 20000);
-  return /captcha|Robot Check|Enter the characters you see|api-services-support@amazon/i.test(t);
+  return /captcha|Robot Check|Enter the characters you see|api-services-support@amazon|Check the box to continue|I am human/i.test(t);
 }
 
-module.exports = { HOME, CONFIG, MARKETS, market, readJ, writeJ, say, slug, sleep, jitter, studio, num, toCsv, launch, blocked };
+module.exports = { marketReady, isoDate, count, HOME, CONFIG, LOG_DIR, MARKETS, market, readJ, writeJ, say, slug, sleep, jitter, studio, num, toCsv, launch, HEADLESS, blocked, browserExe, amazonGate, amazonDone, humanPause, sorry };

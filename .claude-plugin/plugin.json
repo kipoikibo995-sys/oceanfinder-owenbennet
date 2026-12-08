@@ -1,6 +1,6 @@
 {
   "name": "oceanfinder",
-  "version": "0.1.0",
+  "version": "0.2.1",
   "description": "Your AI KDP research agency: a team of agents scans Amazon, estimates sales from BSR, scores competition and hands you a niche report with keywords, title ideas, trademark risks and profit numbers.",
   "author": { "name": "OceanFinder" },
   "license": "MIT"

@@ -8,7 +8,7 @@ Full workflow = the `/oceanfinder` command (Director + team). For a quick answer
 
 1. `node "${CLAUDE_PLUGIN_ROOT}/bin/setup.js"` → must print `READY`.
 2. `node "${CLAUDE_PLUGIN_ROOT}/bin/studio.js"` → `<studio>`. Make `<studio>/.projects/<slug>-<market>/project.json`:
-   `{"title": "...", "keyword": "...", "market": "us", "format": "books", "pages": 2}` (`format`: books | kindle; markets: us uk de fr it es ca au jp nl).
+   `{"title": "...", "keyword": "...", "market": "us", "format": "books", "pages": 2}` (`format`: books | kindle; markets: us uk de fr it es nl ca au).
 3. `node "${CLAUDE_PLUGIN_ROOT}/engine/scan.js" "<project>"` (timeout 900000) → `books.json`. Robot check → tell the user to rerun with `OCEANFINDER_HEADLESS=0` and solve it once.
 4. `node "${CLAUDE_PLUGIN_ROOT}/engine/analyze.js" "<project>"` → prints the score line; details in `analysis.json` → `summary` (don't read the whole books array).
 5. Optional: `profit.js "<project>"`, then `report.js "<project>"` and `bin/export.js "<project>"`.

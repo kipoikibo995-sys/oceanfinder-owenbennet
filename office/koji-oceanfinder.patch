@@ -1,0 +1,2607 @@
+diff --git a/client/index.html b/client/index.html
+index f68e306..f107697 100644
+--- a/client/index.html
++++ b/client/index.html
+@@ -6,7 +6,7 @@
+     <meta name="color-scheme" content="dark" />
+     <meta name="theme-color" content="#12151d" />
+     <meta name="description" content="Escritório virtual em pixel art que mostra, em tempo real, o que seus agentes do Claude Code estão fazendo." />
+-    <title>KoJi</title>
++    <title>OceanFinder</title>
+     <!-- Prévia ao compartilhar o link (Open Graph / Twitter). -->
+     <meta property="og:type" content="website" />
+     <meta property="og:site_name" content="KoJi" />
+diff --git a/client/src/net/store.ts b/client/src/net/store.ts
+index c27dda1..edc6173 100644
+--- a/client/src/net/store.ts
++++ b/client/src/net/store.ts
+@@ -4,6 +4,7 @@
+ // SSE segue conectado por baixo, com os snapshots ao vivo guardados até o stopReplay().
+ // Também cuida da reconexão: quando o navegador desiste do stream (EventSource fechado após erro HTTP,
+ // ex.: servidor reiniciando atrás de um proxy), tenta de novo com espera crescente.
++import { friendlyAgent } from '../ui/ba-friendly';
+ import type { AppearanceParts } from '../../../shared/appearance';
+ import type { Activity, AgentDetail, AgentInfo, FeedItem, Notice, OfficeSnapshot, OutboxMessage, PermissionDecision, PermissionRequestInfo, RoomInfo } from '../../../shared/types';
+ import { DemoSimulator } from '../../../shared/demo/simulator';
+@@ -418,6 +419,8 @@ export class OfficeStore {
+   }
+ 
+   private setSnapshot(snap: OfficeSnapshot): void {
++    // Book Agency: friendly activity words everywhere (no file names or commands)
++    snap = { ...snap, agents: snap.agents.map((a) => (a.id.startsWith('ba:') ? a : friendlyAgent(a))) };
+     this.snapshot = snap;
+     this.agentIndex = new Map(snap.agents.map((a) => [a.id, a]));
+     this.roomIndex = new Map(snap.rooms.map((r) => [r.id, r]));
+diff --git a/client/src/ui/ba-chat.ts b/client/src/ui/ba-chat.ts
+new file mode 100644
+index 0000000..ef96497
+--- /dev/null
++++ b/client/src/ui/ba-chat.ts
+@@ -0,0 +1,382 @@
++// OceanFinder: a friendly chat with the Director (instead of reading a raw terminal).
++// Messages come from the session transcript (GET /api/agents/:id/terminal, SSE); what you type goes into the
++// Director's Claude Code window inside the office (POST /api/pty/:id/input, as a paste + Enter).
++import type { UiContext } from './context';
++import { h } from './dom';
++import { renderMarkdown } from './markdown';
++import { openSetup } from './ba-setup';
++import { auth, freeDirector, liveDirector, newResearch, onAuth, resumeSession, startLogin } from './ba';
++import type { AgentInfo, PermissionAnswer, PermissionRequestInfo, TerminalEntry } from '../../../shared/types';
++
++/** picture cards for style questions (none in OceanFinder; kept so question cards stay generic) */
++const STYLES: Record<string, { name: string; best_for: string; extra_tokens: string }> = {};
++
++export interface Progress { pct: number; now: string; step: number; of: number; steps: Array<{ id: string; label: string; done: boolean }> }
++
++const TEAM: Record<string, string> = {
++  'market-scout': '🛒 Market Scout', 'keyword-researcher': '🔑 Keyword Researcher', 'trend-scout': '🌐 Trend Scout', 'season-checker': '📅 Season Checker',
++  'review-auditor': '⭐ Review Auditor', 'data-analyst': '📊 Data Analyst', 'title-strategist': '✍️ Title Strategist', 'trademark-checker': '🛡 Trademark Checker', 'report-writer': '📄 Report Writer',
++};
++
++export class DirectorChat {
++  readonly el: HTMLElement;
++  readonly button: HTMLButtonElement;
++  private list: HTMLElement;
++  private input: HTMLTextAreaElement;
++  private sendBtn: HTMLButtonElement;
++  private status: HTMLElement;
++  private banner: HTMLElement;
++  private typing: HTMLElement;
++  private es: EventSource | null = null;
++  private agentId = '';
++  private seen = new Set<string>();
++  /** which project this conversation is about (shown in the header) */
++  private project = h('span', { class: 'ba-chat__proj', text: '✨ New project' });
++  /** progress of the current project: steps + bar */
++  private prog = h('div', { class: 'ba-prog', hidden: true });
++  /** "Getting started" checklist (Claude → first research) */
++  private onboard = h('div', { class: 'ba-start', hidden: true });
++  private hideStart = false;
++  private wasLive = false;
++  private hasWork = false;
++    private projectTitle = '';
++  /** the Director's name (the customer can rename / restyle the character in the office) */
++  private who = h('b', { text: '🎩 Director' });
++  private pending = '';
++  /** the Director has replied at least once in this session (ready to receive a pasted excerpt) */
++  private spoke = false;
++  private pastedLong = '';
++  private longPaste = false;
++  /** last conversation shown while no Director is running (reopened when the customer types) */
++  private lastSession = '';
++  private historyTried = false;
++  private fresh = false;
++  private connectedAt = 0;
++  /** bubbles made on this page, kept when the conversation reloads */
++  private local: HTMLElement[] = [];
++  private cards = new Map<string, HTMLElement>();
++
++  constructor(private ctx: UiContext) {
++    this.list = h('div', { class: 'ba-chat__list' });
++    this.typing = h('div', { class: 'ba-msg ba-msg--bot ba-typing', hidden: true }, h('span'), h('span'), h('span'));
++    this.status = h('span', { class: 'ba-chat__status', text: 'offline' });
++    this.banner = h('button', { class: 'ba-chat__need', type: 'button', hidden: true, text: '✋ The Director needs your answer — tap here', on: { click: () => this.openTerminal() } });
++    this.input = h('textarea', { class: 'ba-chat__input', attrs: { rows: '2', placeholder: 'Type a niche keyword, e.g. gratitude journal for teens' } }) as HTMLTextAreaElement;
++    this.input.addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); this.send(); } });
++    this.input.addEventListener('keyup', (e) => e.stopPropagation());
++    this.sendBtn = h('button', { class: 'ui-btn ba-chat__send', type: 'button', text: 'Send', on: { click: () => this.send() } }) as HTMLButtonElement;
++    const head = h('div', { class: 'ba-chat__head' },
++      h('div', { class: 'ba-chat__who' }, this.who, this.project, this.status),
++      h('button', { class: 'ba-chat__term', type: 'button', text: 'Terminal', title: 'Show the raw Claude window', on: { click: () => this.openTerminal() } }),
++      h('button', { class: 'ba-chat__x', type: 'button', text: '▾', title: 'Minimize', on: { click: (e) => { e.stopPropagation(); this.toggle(); } } }));
++    // the title bar stays at the bottom when the chat is minimized: click it to slide the chat back up
++    head.addEventListener('click', () => { if (this.el.classList.contains('is-min')) this.toggle(true); });
++    this.el = h('section', { class: 'ba-chat is-min' }, head, this.prog, this.onboard, this.banner, this.list, this.typing, h('div', { class: 'ba-chat__compose' }, this.input, this.sendBtn));
++    this.button = h('button', { class: 'ui-btn ba-chatbtn', type: 'button', text: '💬 Chat', on: { click: () => this.toggle() } }) as HTMLButtonElement;
++    this.welcome();
++    window.addEventListener('ba:chat-open', () => this.toggle(true));
++    window.addEventListener('ba:chat-reset', () => { this.fresh = true; this.lastSession = ''; this.historyTried = true; this.es?.close(); this.es = null; this.agentId = ''; this.local = []; this.pending = ''; this.projectTitle = ''; this.seen.clear(); this.welcome(); });
++    window.addEventListener('ba:chat-project', (e) => { this.projectTitle = String((e as CustomEvent).detail ?? ''); this.local = []; this.list.replaceChildren(h('div', { class: 'ba-note', text: `📂 Opening “${this.projectTitle}” with the Director…` })); });
++    setInterval(() => void this.whichProject(), 5000);
++    const refresh = async () => {
++      try { const j = (await (await fetch('/api/ba/projects')).json()) as { projects: unknown[] }; this.hasWork = j.projects.length > 0; } catch { /* */ }
++      this.paintStart();
++    };
++    void refresh(); setInterval(() => void refresh(), 15000); onAuth(() => this.paintStart());
++    // the chat is where everything starts: open it when the office loads
++    setTimeout(() => this.toggle(true), 600);
++    window.addEventListener('ba:chat-focus', () => { this.input.focus(); this.input.classList.add('is-nudge'); setTimeout(() => this.input.classList.remove('is-nudge'), 1500); });
++    setInterval(() => this.tick(), 1000);
++  }
++
++  toggle(show?: boolean): void {
++    const open = show === undefined ? this.el.classList.contains('is-min') : show;
++    this.el.classList.toggle('is-min', !open);
++    if (open) this.el.classList.remove('has-new');
++    const x = this.el.querySelector('.ba-chat__x'); if (x) { x.textContent = open ? '▾' : '▴'; (x as HTMLElement).title = open ? 'Minimize' : 'Open the chat'; }
++    if (open) { this.input.focus(); this.scroll(); }
++  }
++
++  private welcome(): void {
++    this.list.replaceChildren(this.bot('Hi! I’m your Director 👋\nTell me a **niche keyword** (the words a reader types on Amazon), e.g. *gratitude journal for teens*.\n\nMy team scans Amazon — sales from BSR, reviews, prices, keywords, season — checks other platforms, and builds you one report with a score, title ideas and a trademark check.'), ...this.local);
++  }
++
++  /** No Director running (office restarted, conversation closed): show the last conversation again. */
++  private async loadHistory(): Promise<void> {
++    try {
++      const j = (await (await fetch('/api/ba/history?session=latest')).json()) as { session?: string; title?: string; at?: number; entries: TerminalEntry[] };
++      if (!j.session || !j.entries.length || this.agentId) return;
++      this.lastSession = j.session; this.projectTitle = j.title ?? '';
++      this.project.textContent = this.projectTitle ? `🔍 ${this.projectTitle}` : '💬 Last conversation';
++      this.seen.clear(); this.list.replaceChildren();
++      this.take(j.entries);
++      this.add(h('div', { class: 'ba-note', text: '💤 The Director is resting. Type below to continue this conversation — or press 🔍 New research for a new niche.' }));
++    } catch { /* office offline */ }
++  }
++
++  /**
++   * First run in a folder: Claude Code asks "Do you trust this folder?" in its (hidden) window before the session
++   * starts. Show it in the chat; "Yes" presses Enter there (the highlighted answer is "Yes, proceed").
++   */
++  /**
++   * The Director exists but waits on a dialog of Claude's own window (a reopened conversation asking to trust the
++   * folder again, a sign-in notice...). The office has no card for those, and what is typed in the chat does not
++   * reach the Director until it is closed: say so in the chat, with the way out.
++   */
++  private dialogCard: HTMLElement | null = null;
++  private dialogSince = 0;
++  private dialogCheck(d: AgentInfo | undefined, st: string): void {
++    const stuck = !!d && st === 'waiting' && !d.permission && !!this.pty();
++    if (!stuck) { this.dialogSince = 0; if (this.dialogCard) { this.dialogCard.remove(); this.dialogCard = null; } return; }
++    if (!this.dialogSince) this.dialogSince = Date.now();
++    if (this.dialogCard || Date.now() - this.dialogSince < 3000) return;
++    const p = this.pty()!;
++    const yes = h('button', { class: 'ui-btn ba-card__go', type: 'button', text: '✓ Yes, continue', on: { click: async () => {
++      yes.disabled = true;
++      await fetch(`/api/pty/${encodeURIComponent(p.id)}/input`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ data: '\r' }) });
++      setTimeout(() => { yes.disabled = false; }, 4000);
++    } } }) as HTMLButtonElement;
++    this.dialogCard = h('div', { class: 'ba-card' },
++      h('div', { class: 'ba-card__title', text: '✋ Claude is asking something in its own window' }),
++      h('div', { class: 'ba-card__q', text: 'Until you answer it, your messages here do not reach the Director. Usually it asks whether you trust your reports folder: “Yes, continue” confirms the highlighted answer. Not sure? Look at the question first.' }),
++      h('div', { class: 'ba-card__chips' }, yes,
++        h('button', { class: 'ui-btn', type: 'button', text: 'Show me the question', on: { click: () => this.openTerminal() } })));
++    this.add(this.dialogCard);
++  }
++
++  private trustCard: HTMLElement | null = null;
++  private trustCheck(d: AgentInfo | undefined): void {
++    const snap = this.ctx.store.snapshot;
++    const waiting = !d && (snap?.ptys ?? []).find((p) => p.exitedAt === undefined && !snap?.agents.some((a) => a.id === p.agentId) && Date.now() - p.startedAt > 6000);
++    if (!waiting) { if (this.trustCard && d) { this.trustCard.remove(); this.trustCard = null; } return; }
++    if (this.trustCard) return;
++    const yes = h('button', { class: 'ui-btn ba-card__go', type: 'button', text: '✓ Yes, trust it', on: { click: async () => {
++      yes.disabled = true;
++      await fetch(`/api/pty/${encodeURIComponent(waiting.id)}/input`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ data: '\r' }) });
++      this.trustCard?.replaceChildren(h('div', { class: 'ba-card__q', text: '✓ Thanks — the Director is starting…' }));
++    } } }) as HTMLButtonElement;
++    this.trustCard = h('div', { class: 'ba-card' },
++      h('div', { class: 'ba-card__title', text: '🔐 Claude asks for permission (first time only)' }),
++      h('div', { class: 'ba-card__q', text: `Do you trust your reports folder? OceanFinder saves your niche reports there, and the team needs to work in it.` }),
++      h('div', { class: 'ba-card__chips' }, yes,
++        h('button', { class: 'ui-btn', type: 'button', text: 'Show me the question', on: { click: () => { this.ctx.terminals?.open(waiting.agentId); } } })));
++    this.add(this.trustCard);
++  }
++
++  /** (StoryStream showed plan usage per video style; OceanFinder has no styles.) */
++  private estimate(_style?: string): { pct: number; guess: boolean } { return { pct: 3, guess: true }; }
++  private usageLine(_style?: string): HTMLElement | null { return null; }
++
++  private paintStart(): void {
++    const live = !!liveDirector(this.ctx);
++    const steps: Array<[boolean, string, string, HTMLElement | null]> = [
++      [auth.loggedIn, 'Connect your Claude account', 'Pro or Max — your team works with it', auth.loggedIn ? null : h('button', { class: 'ui-btn', type: 'button', text: 'Sign in', on: { click: () => startLogin(this.ctx) } })],
++      [this.hasWork, 'Research your first niche', 'Type a keyword below — or press 🔍 New research', this.hasWork ? null : h('button', { class: 'ui-btn', type: 'button', text: '🔍 Start', on: { click: () => openSetup(this.ctx) } })],
++    ];
++    const allDone = auth.loggedIn && this.hasWork;
++    this.onboard.hidden = this.hideStart || live || allDone || !auth.known;
++    const use = auth.loggedIn && !live ? this.usageLine() : null;
++    if (this.onboard.hidden) { this.useEl?.remove(); this.useEl = null; if (use && !live && allDone) { this.useEl = use; this.onboard.after(use); } return; }
++    this.useEl?.remove(); this.useEl = null;
++    this.onboard.replaceChildren(
++      h('div', { class: 'ba-start__head' }, h('b', { text: '🚀 Getting started' }), h('span', { text: `${steps.filter((x) => x[0]).length}/2` }),
++        h('button', { class: 'ba-start__x', type: 'button', text: '×', title: 'Hide', on: { click: () => { this.hideStart = true; this.paintStart(); } } })),
++      ...steps.map(([ok, t, sub, btn], i) => h('div', { class: `ba-start__step${ok ? ' is-done' : ''}` },
++        h('span', { class: 'ba-start__n', text: ok ? '✓' : String(i + 1) }),
++        h('div', { class: 'ba-start__t' }, h('b', { text: t }), h('span', { text: sub })), btn ?? h('span'))),
++      ...(use ? [use] : []));
++  }
++  private useEl: HTMLElement | null = null;
++
++  private async whichProject(): Promise<void> {
++    const d = this.director();
++    if (d) {
++      try {
++        const ps = ((await (await fetch('/api/ba/projects')).json()) as { projects: Array<{ title: string; session?: string; progress?: Progress }> }).projects;
++        const p = ps.find((x) => x.session === d.sessionId); if (p) this.projectTitle = p.title;
++        this.paintProgress(p?.progress);
++      } catch { /* */ }
++    }
++    else this.paintProgress(undefined);
++    this.project.textContent = this.projectTitle ? `🔍 ${this.projectTitle}` : '✨ New project';
++  }
++
++  private paintProgress(p: Progress | undefined): void {
++    this.prog.hidden = !p;
++    if (!p) return;
++    this.prog.replaceChildren(
++      h('div', { class: 'ba-prog__steps' }, ...p.steps.map((st, i) => h('span', { class: `ba-prog__step${st.done ? ' is-done' : i + 1 === p.step ? ' is-now' : ''}`, text: (st.done ? '✓ ' : '') + st.label }))),
++      h('div', { class: 'ba-prog__bar' }, h('i', { style: `width:${p.pct}%` })),
++      h('div', { class: 'ba-prog__txt', text: p.pct >= 100 ? '✅ Finished' : `Step ${p.step} of ${p.of} · ${p.now} · ${p.pct}%` }));
++  }
++
++  private director(): AgentInfo | undefined {
++    // only the Director that is running now (one conversation per project; old ones are reopened from Projects)
++    return liveDirector(this.ctx)?.agent;
++  }
++
++  private pty() {
++    return this.ctx.store.snapshot?.ptys?.find((p) => p.agentId === this.agentId && p.exitedAt === undefined);
++  }
++
++  private tick(): void {
++    const d = this.director();
++    if (d && d.id !== this.agentId) { this.connect(d.id); void this.whichProject(); }
++    if (!d && !this.agentId && !this.historyTried && !this.fresh) { this.historyTried = true; void this.loadHistory(); }
++    if (d) this.who.textContent = `🎩 ${d.name}`;
++    const st = d?.status ?? 'offline';
++    this.status.textContent = !d || !this.pty() ? 'ready when you are' : st === 'working' ? 'working…' : st === 'waiting' ? 'needs you' : 'online';
++    this.status.className = `ba-chat__status is-${st}`;
++    this.typing.hidden = st !== 'working';
++    this.banner.hidden = st !== 'waiting' || !!d?.permission;
++    this.dialogCheck(d, st);
++    const can = !!this.pty();
++    this.input.disabled = false; this.sendBtn.disabled = false;
++    if (can && this.pending && st !== 'working' && this.spoke && Date.now() - this.connectedAt > 2500) { const t = this.pending; this.pending = ''; this.pastedLong = this.longPaste ? t.trim() : ''; this.longPaste = false; void this.deliver(t); }
++    this.input.placeholder = can ? 'Message your Director…' : 'Type a niche keyword to research…';
++    this.permissions(d);
++    if (!!d !== this.wasLive) { this.wasLive = !!d; this.paintStart(); }
++    this.trustCheck(d);
++    // team members working right now
++    const subs = (this.ctx.store.snapshot?.agents ?? []).filter((a) => a.kind === 'sub' && a.parentId === this.agentId && a.status === 'done');
++    for (const s of subs) {
++      const key = 'done:' + s.id; if (this.seen.has(key)) continue; this.seen.add(key);
++      const role = TEAM[(s.role ?? '').split(':').pop() ?? ''] ?? TEAM[Object.keys(TEAM).find((k) => s.name.toLowerCase().replace(' ', '-') === k) ?? ''] ?? `👤 ${s.name}`;
++      this.add(h('div', { class: 'ba-note', text: `✅ ${role} finished${s.title ? ': ' + s.title : ''}` }));
++    }
++  }
++
++  private connect(id: string): void {
++    this.es?.close(); this.agentId = id; this.seen.clear(); this.spoke = !!this.lastSession; this.fresh = false; this.connectedAt = Date.now(); this.welcome();
++    this.es = new EventSource(`/api/agents/${encodeURIComponent(id)}/terminal`);
++    this.es.addEventListener('init', (ev) => { this.seen.clear(); this.welcome(); this.take(JSON.parse((ev as MessageEvent).data).entries ?? []); });
++    this.es.addEventListener('append', (ev) => { const d = JSON.parse((ev as MessageEvent).data); this.take(Array.isArray(d) ? d : d.entries ?? [d]); });
++  }
++
++  private take(entries: TerminalEntry[]): void {
++    for (const e of entries) {
++      if (this.seen.has(e.id)) continue; this.seen.add(e.id);
++      if (e.kind === 'user') {
++        const t = e.text.trim();
++        if (!t || t.startsWith('<')) continue;
++        if (this.pastedLong && t === this.pastedLong) continue;
++        if (t.startsWith('/oceanfinder')) { const arg = t.replace(/^\/oceanfinder\S*\s*/, ''); this.add(this.me(/^PROJECT: /.test(arg) ? `🔍 New research${this.projectTitle ? ': ' + this.projectTitle : ''}` : /^CONTINUE: /.test(arg) ? '↩ Continue this research' : arg.replace(/^CHAT:\s*/, '') || '🔍 New research')); continue; }
++        this.add(this.me(t));
++      } else if (e.kind === 'assistant' && e.text.trim()) { this.spoke = true; this.add(this.bot(e.text)); }
++      else if (e.kind === 'tool' && /^(Agent|Task)$/.test(e.tool)) {
++        const who = Object.keys(TEAM).find((k) => e.title.toLowerCase().includes('oceanfinder:' + k) || e.title.toLowerCase().includes(k.replace('-', ' ')));
++        this.add(h('div', { class: 'ba-note', text: who ? `📨 Director → ${TEAM[who]}` : '📨 Director handed work to the team' }));
++      } else if (e.kind === 'tool' && /open\.js|export\.js/.test(e.title)) this.add(h('div', { class: 'ba-note ba-note--ok', text: '🎉 Your niche report is ready — open it from 📂 My niches' }));
++      else if (e.kind === 'system' && e.level === 'error') this.add(h('div', { class: 'ba-note ba-note--err', text: '⚠️ ' + e.text }));
++    }
++  }
++
++  /** Questions (AskUserQuestion) and approvals from the Director or a teammate, answered right in the chat. */
++  private permissions(d: AgentInfo | undefined): void {
++    const team = (this.ctx.store.snapshot?.agents ?? []).filter((a) => a.id === d?.id || (a.kind === 'sub' && a.parentId === d?.id));
++    const live = new Set<string>();
++    for (const a of team) {
++      const p = a.permission; if (!p) continue; live.add(p.id);
++      if (!this.cards.has(p.id)) { const c = p.questions?.length ? this.questionCard(p) : this.approveCard(a, p); this.cards.set(p.id, c); this.add(c); }
++    }
++    for (const [id, c] of this.cards) if (!live.has(id) && !c.classList.contains('is-done')) { c.classList.add('is-done'); c.querySelectorAll('button').forEach((b) => (b.disabled = true)); }
++  }
++
++  private questionCard(p: PermissionRequestInfo): HTMLElement {
++    const picks = new Map<number, Set<number>>(); const other = new Map<number, string>();
++    const card = h('div', { class: 'ba-card' }, h('div', { class: 'ba-card__title', text: '🙋 A few quick choices' }));
++    const go = h('button', { class: 'ui-btn ba-card__go', type: 'button', text: 'Send my answers', on: { click: () => void submit() } }) as HTMLButtonElement;
++    const ready = () => { go.disabled = !p.questions!.every((q) => (picks.get(q.index)?.size ?? 0) > 0 || !!other.get(q.index)); };
++    for (const q of p.questions ?? []) {
++      const styleOf = (label: string) => { const k = label.replace(/\(.*?\)/g, '').trim().toLowerCase(); return Object.keys(STYLES).find((id) => STYLES[id].name.toLowerCase() === k || id === k); };
++      const isStyle = q.options.filter((o) => styleOf(o.label)).length >= 2;
++      const chips = h('div', { class: isStyle ? 'ba-card__chips ba-styles' : 'ba-card__chips' });
++      for (const o of q.options) {
++        const sid = isStyle ? styleOf(o.label) : undefined;
++        const chip = h('button', { class: sid ? 'ba-chip ba-style' : 'ba-chip', type: 'button', title: o.description ?? '', text: sid ? undefined : o.label, on: { click: () => {
++          const set = picks.get(q.index) ?? new Set<number>();
++          if (q.multiSelect) { if (set.has(o.index)) set.delete(o.index); else set.add(o.index); } else { set.clear(); set.add(o.index); other.delete(q.index); }
++          picks.set(q.index, set);
++          chips.querySelectorAll('.ba-chip').forEach((c, i) => c.classList.toggle('is-on', set.has(q.options[i].index)));
++          ready();
++        } } });
++        if (sid) {
++          const st = STYLES[sid]; const free = /^0/.test(st.extra_tokens);
++          chip.append(h('img', { attrs: { src: `/api/ba/style?id=${sid}`, alt: '', loading: 'lazy' } }),
++            h('span', { class: 'ba-style__name', text: st.name + (/recommended/i.test(o.label) ? ' ⭐' : '') }),
++            h('span', { class: 'ba-style__desc', text: st.best_for.split(/[.:]/)[0] }),
++            h('span', { class: `ba-style__cost${free ? '' : ' is-more'}`, text: `≈${this.estimate(sid).pct}% of your 5-hour limit${free ? '' : ' (more drawings)'}` }));
++        }
++        chips.append(chip);
++      }
++      const free = h('input', { class: 'ba-card__other', attrs: { placeholder: 'or type your own…' } }) as HTMLInputElement;
++      free.addEventListener('keydown', (e) => e.stopPropagation());
++      free.addEventListener('input', () => { other.set(q.index, free.value.trim()); if (free.value.trim() && !q.multiSelect) { picks.delete(q.index); chips.querySelectorAll('.ba-chip').forEach((c) => c.classList.remove('is-on')); } ready(); });
++      card.append(h('div', { class: 'ba-card__q', text: q.question }), chips, ...(isStyle ? [] : [free]));
++      if (isStyle) { const u = this.usageLine(); if (u) card.append(u); }
++    }
++    card.append(go); ready();
++    const submit = async () => {
++      const answers: PermissionAnswer[] = (p.questions ?? []).map((q) => {
++        const o = other.get(q.index); const sel = [...(picks.get(q.index) ?? [])];
++        return o && !sel.length ? { question: q.index, other: o } : { question: q.index, options: sel, ...(o ? { other: o } : {}) };
++      });
++      go.disabled = true;
++      const err = await this.ctx.store.decidePermission(p.id, { behavior: 'answer', answers });
++      if (err) { go.disabled = false; this.ctx.announce(err); return; }
++      const summary = (p.questions ?? []).map((q) => { const o = other.get(q.index); const l = q.options.filter((x) => picks.get(q.index)?.has(x.index)).map((x) => x.label); return `${q.header ?? q.question}: ${[...l, ...(o ? [o] : [])].join(', ')}`; }).join('\n');
++      card.replaceWith(this.me(summary)); this.cards.set(p.id, h('div', { class: 'is-done' }));
++    };
++    return card;
++  }
++
++  private approveCard(a: AgentInfo, p: PermissionRequestInfo): HTMLElement {
++    const who = a.kind === 'main' ? 'The Director' : (TEAM[(a.role ?? '').split(':').pop() ?? ''] ?? a.name);
++    const decide = async (behavior: 'allow' | 'deny') => {
++      const err = await this.ctx.store.decidePermission(p.id, behavior === 'deny' ? { behavior, message: 'The customer said no.' } : { behavior });
++      if (err) this.ctx.announce(err);
++    };
++    return h('div', { class: 'ba-card' },
++      h('div', { class: 'ba-card__title', text: `🔐 ${who} asks for permission` }),
++      h('div', { class: 'ba-card__q', text: p.text || p.title }),
++      h('div', { class: 'ba-card__chips' },
++        h('button', { class: 'ui-btn ba-card__go', type: 'button', text: '✓ Allow', on: { click: () => void decide('allow') } }),
++        h('button', { class: 'ui-btn', type: 'button', text: 'Not now', on: { click: () => void decide('deny') } })));
++  }
++
++  private bot(md: string): HTMLElement { const b = h('div', { class: 'ba-msg ba-msg--bot' }); b.append(renderMarkdown(md)); return b; }
++  private me(text: string): HTMLElement { return h('div', { class: 'ba-msg ba-msg--me', text: text.length > 600 ? text.slice(0, 600) + '…' : text }); }
++  private add(el: HTMLElement): void { this.list.append(el); this.scroll(); if (this.el?.classList.contains('is-min')) this.el.classList.add('has-new'); }
++  private scroll(): void { requestAnimationFrame(() => { this.list.scrollTop = this.list.scrollHeight; }); }
++
++  private async deliver(text: string): Promise<void> {
++    const p = this.pty(); if (!p) { this.pending = text; return; }
++    const data = (text.includes('\n') ? `\x1b[200~${text}\x1b[201~` : text) + '\r';
++    await fetch(`/api/pty/${encodeURIComponent(p.id)}/input`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ data }) });
++  }
++
++  private async send(): Promise<void> {
++    const text = this.input.value.trim(); const p = this.pty();
++    if (!text) return;
++    this.input.value = '';
++    // no Director yet: the first thing the customer sends (their excerpt) starts the session
++    if (!p && this.lastSession && !this.fresh) {
++      this.add(this.me(text)); this.local = []; this.longPaste = false;
++      this.pending = text; // shown again from the conversation itself once it is reopened
++      void resumeSession(this.ctx, this.lastSession);
++      return;
++    }
++    if (!p) {
++      // a niche keyword: every choice is made in the "New research" window (the office prepares the project itself)
++      if (text.length > 120 || text.split(/\s+/).length > 12) { this.add(this.me(text)); void newResearch(this.ctx, `CHAT: ${text.replace(/\s+/g, ' ')}`); return; }
++      openSetup(this.ctx, { keyword: text });
++      return;
++    }
++    // bracketed paste keeps multi-line excerpts in one message; then Enter
++    const data = (text.includes('\n') ? `\x1b[200~${text}\x1b[201~` : text) + '\r';
++    const r = await fetch(`/api/pty/${encodeURIComponent(p.id)}/input`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ data }) });
++    if (!r.ok) this.ctx.announce('Could not send the message.');
++  }
++
++  private openTerminal(): void { if (this.agentId) this.ctx.terminals?.open(this.agentId); }
++}
+diff --git a/client/src/ui/ba-friendly.ts b/client/src/ui/ba-friendly.ts
+new file mode 100644
+index 0000000..e6910cc
+--- /dev/null
++++ b/client/src/ui/ba-friendly.ts
+@@ -0,0 +1,76 @@
++// OceanFinder: plain-English activity lines for publishers (instead of tool names and file names).
++const KNOWN = new Set<string>();
++/** Same text in, same text out: friendly lines are never translated twice (the feed and the store both call this). */
++export function friendly(agent: string, text: string): string {
++  if (KNOWN.has(text)) return text;
++  const out = friendlyOnce(agent, text);
++  KNOWN.add(out);
++  return out;
++}
++function friendlyOnce(agent: string, text: string): string {
++  const t = text.toLowerCase();
++  const has = (...w: string[]) => w.some((x) => t.includes(x));
++  if (/^(done|concluí|finished)/i.test(text) || t.startsWith('done in')) return text;
++  if (has('thinking', 'pensando')) return 'Thinking…';
++  switch (agent) {
++    case 'Market Scout':
++      return has('detail', 'bsr', 'product') ? 'Reading each book’s sales rank' : 'Scanning the Amazon search results';
++    case 'Keyword Researcher':
++      return has('writ', 'keywords.md', 'pick') ? 'Picking your 7 KDP keywords' : 'Collecting what readers type on Amazon';
++    case 'Trend Scout':
++      return has('chrome', 'tab', 'navigate', 'page') ? 'Reading other platforms in Chrome' : has('writ', 'platforms.md', 'candidates') ? 'Summing up demand across platforms' : 'Checking Etsy, Pinterest, Goodreads and more';
++    case 'Season Checker':
++      return 'Reading 5 years of Google Trends';
++    case 'Review Auditor':
++      return has('writ', 'audit') ? 'Listing what readers love and hate' : 'Reading competitor reviews';
++    case 'Data Analyst':
++      return has('writ', 'verdict') ? 'Writing the verdict' : 'Estimating sales, competition and profit';
++    case 'Title Strategist':
++      return has('read') ? 'Studying the titles that sell' : 'Writing title and subtitle ideas';
++    case 'Trademark Checker':
++      return has('search', 'fetch', 'uspto', 'web') ? 'Searching the trademark registers' : 'Screening titles for trademark risk';
++    case 'Report Writer':
++      return has('export') ? 'Saving your report and spreadsheets' : 'Building your niche report';
++    case 'Director':
++      if (has(' wait', 'status.json')) return 'Checking on the team';
++      if (has('export')) return 'Saving your report';
++      if (has('season')) return 'Checking the season';
++      if (has('research.js')) return 'Opening other platforms';
++      if (has('scan.js')) return 'Scanning Amazon';
++      if (has('analyze')) return 'Crunching the numbers';
++      if (has('report.js')) return 'Building the report';
++      if (has('setup')) return 'Getting the tools ready';
++      if (has('office')) return 'Opening the office';
++      if (has('open.js')) return 'Opening your niche report';
++      if (has('project.json')) return 'Starting a new research';
++      if (has('deleg', 'agent', 'task')) return 'Handing work to the team';
++      if (has('reply', 'resposta', 'question', 'pergunta')) return 'Talking to you';
++      return 'Managing the research';
++    default:
++      return plain(text);
++  }
++}
++
++/** Anything else: no file names, commands or code words — just what is happening. */
++export function plain(text: string): string {
++  if (/^(done|finished|delivering|entregando|📦)/i.test(text)) return text;
++  const t = text.toLowerCase();
++  if (/\.(txt|md|json|js|ts|mjs|wav|mp4|png|log)\b/.test(t) || /(bash|node |npm |\$ |\(|\))/.test(t)) {
++    if (/^(read|lendo|reading)/i.test(text)) return 'Reading';
++    if (/^(writ|edit|escrevendo|editando)/i.test(text)) return 'Writing';
++    if (/^(search|grep|glob|procur)/i.test(text)) return 'Looking something up';
++    return 'Working on it';
++  }
++  return text;
++}
++
++/** OceanFinder: rewrite every agent's activity in friendly words before the office shows it (bubbles, cards, lists). */
++export function friendlyAgent<T extends { kind: string; name: string; activity?: { text: string } ; recent?: Array<{ text: string }> }>(a: T): T {
++  const who = a.kind === 'main' ? 'Director' : a.name;
++  const fix = <A extends { text: string }>(x: A): A => {
++    const t = friendly(who, x.text);
++    return t === x.text ? x : { ...x, text: t };
++  };
++  if (!a.activity && !a.recent?.length) return a;
++  return { ...a, ...(a.activity ? { activity: fix(a.activity) } : {}), ...(a.recent ? { recent: a.recent.map(fix) } : {}) };
++}
+diff --git a/client/src/ui/ba-notify.ts b/client/src/ui/ba-notify.ts
+new file mode 100644
+index 0000000..9dd5741
+--- /dev/null
++++ b/client/src/ui/ba-notify.ts
+@@ -0,0 +1,64 @@
++// OceanFinder: tell the customer when a niche report is ready (or has a problem) even if they are doing something else:
++// a system notification (Windows / macOS), a soft chime, and a counter in the browser tab title.
++interface P { slug: string; title: string; stage: string; score?: number; verdict?: string }
++
++let unseen = 0;
++let baseTitle = '';
++const known = new Map<string, string>();
++
++/** Ask once (from a click: browsers only allow the request then). */
++export function askNotifications(): void {
++  try { if ('Notification' in window && Notification.permission === 'default') void Notification.requestPermission(); } catch { /* unsupported */ }
++}
++
++function chime(happy: boolean): void {
++  try {
++    const ac = new AudioContext();
++    const notes = happy ? [659.25, 783.99, 1046.5] : [440, 349.23];
++    notes.forEach((f, i) => {
++      const o = ac.createOscillator(), g = ac.createGain();
++      o.type = 'sine'; o.frequency.value = f;
++      const t = ac.currentTime + i * 0.16;
++      g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(0.18, t + 0.02); g.gain.exponentialRampToValueAtTime(0.001, t + 0.5);
++      o.connect(g).connect(ac.destination); o.start(t); o.stop(t + 0.55);
++    });
++    setTimeout(() => void ac.close(), 1500);
++  } catch { /* no audio */ }
++}
++
++function paintTitle(): void {
++  if (!baseTitle) baseTitle = document.title.replace(/^\(\d+\)\s*/, '');
++  document.title = unseen ? `(${unseen}) ✅ ${baseTitle}` : baseTitle;
++}
++
++function notify(title: string, body: string, happy: boolean): void {
++  chime(happy);
++  if (document.hidden || !document.hasFocus()) { unseen++; paintTitle(); }
++  try {
++    if ('Notification' in window && Notification.permission === 'granted') {
++      const n = new Notification(title, { body, icon: '/favicon.ico', tag: 'oceanfinder' });
++      n.onclick = () => { window.focus(); window.dispatchEvent(new Event('ba:projects-open')); n.close(); };
++    }
++  } catch { /* unsupported */ }
++}
++
++export function startNotifications(announce: (t: string) => void): void {
++  window.addEventListener('focus', () => { unseen = 0; paintTitle(); });
++  document.addEventListener('visibilitychange', () => { if (!document.hidden) { unseen = 0; paintTitle(); } });
++  let first = true;
++  const poll = async () => {
++    let ps: P[] = [];
++    try { ps = ((await (await fetch('/api/ba/projects')).json()) as { projects: P[] }).projects; } catch { return; }
++    for (const p of ps) {
++      const state = `${p.stage}|`;
++      const before = known.get(p.slug);
++      known.set(p.slug, state);
++      if (first || before === undefined || before === state) continue;
++      const [was] = before.split('|');
++      if (p.stage === 'done' && was !== 'done') { notify('🎉 Your niche report is ready', `“${p.title}”${p.score != null ? ` scored ${p.score}/100` : ''} — open it in My niches.`, true); announce(`🎉 “${p.title}” report is ready`); }
++      else if (p.stage === 'error' && was !== 'error') notify('⚠️ A research needs your attention', `“${p.title}” had a problem. Open the chat to see what happened.`, false);
++    }
++    first = false;
++  };
++  void poll(); setInterval(() => void poll(), 5000);
++}
+diff --git a/client/src/ui/ba-projects.ts b/client/src/ui/ba-projects.ts
+new file mode 100644
+index 0000000..675f517
+--- /dev/null
++++ b/client/src/ui/ba-projects.ts
+@@ -0,0 +1,165 @@
++// OceanFinder: the "Projects" window — every niche research (click one to see its score and open the report),
++// and the report folders the customer uses (switch between them).
++import type { UiContext } from './context';
++import { h } from './dom';
++import { continueProject, newResearch } from './ba';
++import { chooseStudio, onStudio, refreshStudio, studio } from './ba-studio';
++
++interface Project {
++  slug: string; title: string; keyword: string; market: string; format: string; stage: string; report: boolean;
++  score?: number; verdict?: string; medianBsr?: number; medianReviews?: number; books?: number; season?: string;
++  session?: string; progress?: { pct: number; now: string; step: number; of: number }; mtime: number; created: number;
++}
++
++export const STAGE: Record<string, string> = { researching: '🔎 Researching', analysing: '📊 Analysing', ideas: '✍️ Finishing', done: '✅ Report ready' };
++const date = (ms: number) => new Date(ms).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
++const shortPath = (p: string) => (p.length > 46 ? '…' + p.slice(-45) : p);
++const scoreClass = (s?: number) => (s == null ? '' : s >= 65 ? 'is-blue' : s >= 45 ? 'is-amber' : 'is-red');
++const fmt = (n?: number) => (n == null ? '–' : n.toLocaleString('en-US'));
++
++export class ProjectsWindow {
++  readonly button: HTMLButtonElement;
++  private el: HTMLElement | null = null;
++  private selected = '';
++  private filter = '';
++  private projects: Project[] = [];
++  private timer: ReturnType<typeof setInterval> | undefined;
++  private lastKey = '';
++
++  constructor(private ctx: UiContext) {
++    this.button = h('button', { class: 'ui-btn ba-projbtn', type: 'button', text: '📂 My niches', title: 'All your niche researches', on: { click: () => this.open() } }) as HTMLButtonElement;
++    window.addEventListener('ba:projects-open', () => this.open());
++    window.addEventListener('ba:report-open', (e) => { this.selected = String((e as CustomEvent).detail ?? ''); this.open(); });
++    onStudio(() => { if (this.el) { this.selected = ''; void this.load(); } });
++  }
++
++  open(): void {
++    if (!this.el) {
++      this.el = h('div', { class: 'ba-proj', on: { click: (e) => { if (e.target === this.el) this.close(); } } });
++      this.el.addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Escape') this.close(); });
++      document.body.append(this.el);
++      this.timer = setInterval(() => void this.load(true), 4000);
++    }
++    void refreshStudio(); void this.load();
++  }
++
++  close(): void { this.el?.remove(); this.el = null; this.frame = null; clearInterval(this.timer); }
++
++  private async load(quiet = false): Promise<void> {
++    try {
++      const p = await fetch('/api/ba/projects').then((r) => r.json());
++      const key = JSON.stringify(p.projects);
++      if (quiet && key === this.lastKey) return;
++      this.lastKey = key; this.projects = p.projects;
++    } catch { /* office offline */ }
++    this.render();
++  }
++
++  private act(slug: string, what: string): void {
++    void fetch('/api/ba/open', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ slug, what }) })
++      .then((r) => { if (!r.ok) this.ctx.announce('That file is not there yet.'); });
++  }
++
++  private render(): void {
++    if (!this.el) return;
++    const keepScroll = this.el.querySelector('.ba-proj__body')?.scrollTop ?? 0;
++    this.el.replaceChildren(h('div', { class: 'ba-proj__card', role: 'dialog' }, this.header(), this.tabs(), this.list()));
++    const body = this.el.querySelector('.ba-proj__body'); if (body) body.scrollTop = keepScroll;
++  }
++
++  private header(): HTMLElement {
++    const sel = h('select', { class: 'ba-proj__folder', title: 'Your report folders' }) as HTMLSelectElement;
++    const list = studio.studios?.length ? studio.studios : [studio.path];
++    for (const p of list) sel.append(h('option', { text: '📁 ' + shortPath(p), attrs: { value: p, ...(p === studio.path ? { selected: true } : {}) } }));
++    sel.append(h('option', { text: '➕ Add another folder…', attrs: { value: '+' } }));
++    sel.addEventListener('change', async () => {
++      const v = sel.value;
++      if (v === '+') { sel.value = studio.path; await chooseStudio(this.ctx); return; }
++      if (v === studio.path) return;
++      const r = await fetch('/api/ba/studio', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ path: v }) });
++      if (!r.ok) { this.ctx.announce('Could not open that folder.'); sel.value = studio.path; return; }
++      await refreshStudio();
++    });
++    return h('div', { class: 'ba-proj__head' },
++      h('h2', { text: '📂 My niches' }), sel,
++      h('button', { class: 'ui-btn', type: 'button', text: '📁 Open folder', title: studio.path, on: { click: () => this.act('', 'studio') } }),
++      h('button', { class: 'ba-proj__x', type: 'button', text: '×', title: 'Close', on: { click: () => this.close() } }));
++  }
++
++  private tabs(): HTMLElement {
++    const search = h('input', { class: 'ba-proj__search', attrs: { placeholder: '🔍 Search…', value: this.filter } }) as HTMLInputElement;
++    search.addEventListener('input', () => { this.filter = search.value; const pos = search.selectionStart; this.render(); const s2 = this.el?.querySelector('.ba-proj__search') as HTMLInputElement | null; s2?.focus(); s2?.setSelectionRange(pos, pos); });
++    return h('div', { class: 'ba-proj__tabs' }, h('span', { class: 'ba-proj__tab is-on', text: `🌊 Researches (${this.projects.length})` }), search,
++      h('button', { class: 'ui-btn ba-newvideo', type: 'button', text: '🔍 New research', on: { click: () => { this.close(); void newResearch(this.ctx); } } }));
++  }
++
++  private list(): HTMLElement {
++    const q = this.filter.trim().toLowerCase();
++    const ps = this.projects.filter((p) => !q || `${p.title} ${p.keyword}`.toLowerCase().includes(q));
++    if (!this.projects.length) return h('div', { class: 'ba-proj__body ba-proj__empty' }, h('p', { text: 'No researches in this folder yet.' }), h('p', { text: 'Press 🔍 New research and type a niche keyword.' }));
++    const sel = ps.find((p) => p.slug === this.selected) ?? ps[0];
++    const grid = h('div', { class: 'ba-proj__grid' }, ...ps.map((p) => h('button', { class: `ba-proj__item${p === sel ? ' is-sel' : ''}`, type: 'button', on: { click: () => { this.selected = p.slug; this.render(); } } },
++      h('div', { class: 'ba-proj__pic' },
++        h('div', { class: `of-score ${scoreClass(p.score)}` }, h('b', { text: p.score != null ? String(p.score) : '…' }), h('span', { text: p.score != null ? '/100' : '' })),
++        h('span', { class: `ba-proj__badge is-${p.stage}`, text: STAGE[p.stage] ?? p.stage })),
++      h('div', { class: 'ba-proj__title', text: p.keyword || p.title }),
++      h('div', { class: 'ba-proj__sub', text: [p.market.toUpperCase(), p.format === 'kindle' ? 'Kindle' : 'Print', date(p.created || p.mtime)].join(' · ') }))));
++    return h('div', { class: 'ba-proj__split' }, h('div', { class: 'ba-proj__body' }, ps.length ? grid : h('p', { class: 'ba-proj__none', text: 'Nothing matches your search.' })), sel ? this.detail(sel) : h('div'));
++  }
++
++  /** The report shown right here (kept across refreshes so the scroll position stays). */
++  private frame: { key: string; el: HTMLElement } | null = null;
++  private viewer(p: Project): HTMLElement {
++    const key = `${p.slug}|${p.report}|${p.mtime}`;
++    if (this.frame?.key === key) return this.frame.el;
++    const el = p.report
++      ? h('iframe', { class: 'of-report', attrs: { src: `/api/ba/report?slug=${encodeURIComponent(p.slug)}&t=${p.mtime}`, title: 'Niche report', sandbox: 'allow-scripts allow-popups allow-downloads' } })
++      : h('div', { class: 'ba-proj__ph', text: p.progress && p.progress.pct < 100 ? `${p.progress.now}… ${p.progress.pct}%` : 'The report appears here when the team is done.' });
++    this.frame = { key, el };
++    return el;
++  }
++
++  private detail(p: Project): HTMLElement {
++    const b = (text: string, what: string, on = true) => h('button', { class: 'ui-btn', type: 'button', text, attrs: { disabled: !on }, on: { click: () => this.act(p.slug, what) } });
++    const running = p.progress && p.progress.pct < 100;
++    return h('aside', { class: 'ba-proj__detail of-detail' },
++      h('h3', { text: p.title }),
++      h('div', { class: `ba-proj__state is-${p.stage}`, text: running ? `${p.progress!.now} — step ${p.progress!.step} of ${p.progress!.of}` : STAGE[p.stage] ?? p.stage }),
++      ...(running ? [h('div', { class: 'ba-prog__bar' }, h('i', { style: `width:${p.progress!.pct}%` }))] : []),
++      h('dl', { class: 'ba-proj__facts' },
++        ...(p.score != null ? [h('dt', { text: 'Score' }), h('dd', {}, h('b', { class: `of-score-txt ${scoreClass(p.score)}`, text: `${p.score}/100` }), ` · ${p.verdict ?? ''}`)] : []),
++        ...(p.medianBsr != null ? [h('dt', { text: 'Median BSR' }), h('dd', { text: fmt(p.medianBsr) })] : []),
++        ...(p.medianReviews != null ? [h('dt', { text: 'Median reviews' }), h('dd', { text: fmt(p.medianReviews) })] : []),
++        ...(p.season ? [h('dt', { text: 'Season' }), h('dd', { text: p.season })] : []),
++        h('dt', { text: 'Made' }), h('dd', { text: date(p.created || p.mtime) })),
++      h('div', { class: 'ba-proj__btns' }, b('🌐 Open report in browser', 'report', p.report), b('📊 Books.csv', 'books', p.report), b('🔑 Keywords.csv', 'keywords', p.report), b('📁 Folder', 'folder')),
++      this.viewer(p),
++      h('button', { class: 'ui-btn ba-proj__cont', type: 'button', text: '✏️ Ask the Director', title: 'Reopen this research’s conversation: other filters, a long-tail keyword, redo one part…', on: { click: () => { this.close(); void continueProject(this.ctx, p); } } }),
++      h('button', { class: 'ba-proj__del', type: 'button', text: '🗑 Delete this research', on: { click: () => this.confirmDelete(p) } }));
++  }
++
++  /** Ask before deleting: what goes away and where it can still be found. */
++  private confirmDelete(p: Project): void {
++    const busy = p.stage !== 'done';
++    const box = h('div', { class: 'ba-confirm', on: { click: (e) => { if (e.target === box) box.remove(); } } });
++    const msg = h('div', { class: 'ba-confirm__err', hidden: true });
++    const yes = h('button', { class: 'ui-btn ba-confirm__yes', type: 'button', text: '🗑 Yes, delete it', on: { click: async () => {
++      yes.disabled = true;
++      const r = await fetch('/api/ba/delete', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ slug: p.slug }) });
++      const j = (await r.json()) as { error?: string };
++      if (!r.ok) { yes.disabled = false; msg.textContent = '⚠️ ' + (j.error ?? 'Could not delete it.'); msg.hidden = false; return; }
++      box.remove(); this.selected = ''; this.ctx.announce(`Deleted “${p.title}”`); void this.load();
++    } } }) as HTMLButtonElement;
++    const no = h('button', { class: 'ui-btn', type: 'button', text: 'Cancel', on: { click: () => box.remove() } }) as HTMLButtonElement;
++    box.append(h('div', { class: 'ba-confirm__card', role: 'alertdialog' },
++      h('div', { class: 'ba-confirm__icon', text: '🗑' }),
++      h('h3', { text: `Delete “${p.title}”?` }),
++      h('p', { text: 'This removes the report, the tables and the team’s notes from the office.' }),
++      h('ul', {},
++        h('li', { text: 'Changed your mind later? It is moved to a hidden “deleted” folder, so support can still bring it back.' }),
++        ...(busy ? [h('li', { class: 'ba-confirm__warn', text: '⚠️ Your team may still be working on this research. Delete only if you stopped it.' })] : [])),
++      msg, h('div', { class: 'ba-confirm__btns' }, no, yes)));
++    box.addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Escape') box.remove(); });
++    this.el?.append(box); no.focus();
++  }
++}
+diff --git a/client/src/ui/ba-setup.ts b/client/src/ui/ba-setup.ts
+new file mode 100644
+index 0000000..20db6e7
+--- /dev/null
++++ b/client/src/ui/ba-setup.ts
+@@ -0,0 +1,105 @@
++// OceanFinder: "New research" — one window with every choice (niche keyword, marketplace, format, depth, book type,
++// extras). The office prepares the project itself, then the Director starts the team right away: no questions in
++// the chat, less Claude usage.
++import type { UiContext } from './context';
++import { h } from './dom';
++import { newResearch } from './ba';
++import { askNotifications } from './ba-notify';
++
++export interface SetupSource { keyword?: string }
++
++const MARKETS: Array<[string, string]> = [['us', '🇺🇸 Amazon.com'], ['uk', '🇬🇧 .co.uk'], ['de', '🇩🇪 .de'], ['fr', '🇫🇷 .fr'], ['it', '🇮🇹 .it'], ['es', '🇪🇸 .es'], ['ca', '🇨🇦 .ca'], ['au', '🇦🇺 .com.au'], ['jp', '🇯🇵 .co.jp'], ['nl', '🇳🇱 .nl']];
++const TYPES: Array<[string, string, string]> = [
++  ['lowcontent', '📓 Low-content', 'coloring, journals, planners, puzzles'],
++  ['kids', '🧸 Kids & education', 'workbooks, activity books'],
++  ['nonfiction', '📘 Non-fiction', 'how-to, self-help, hobbies'],
++  ['fiction', '📖 Fiction', 'novels, mystery, thrillers'],
++  ['romance', '💞 Romance', 'tropes, subgenres'],
++  ['fantasy', '🐉 Fantasy', 'LitRPG, progression, cultivation'],
++];
++const EXTRAS: Array<[string, string, string]> = [
++  ['platforms', '🌐 Other platforms', 'Etsy, Pinterest, Goodreads, other stores… (opens tabs)'],
++  ['ideas', '✍️ Title ideas', 'titles, subtitles, description hook'],
++  ['trademark', '🛡 Trademark check', 'first-pass risk screen'],
++  ['reviews', '⭐ Review audit', 'what readers love and hate'],
++];
++const KEY = 'of:setup';
++const load = (): Record<string, string> => { try { return JSON.parse(localStorage.getItem(KEY) || '{}'); } catch { return {}; } };
++const save = (v: Record<string, string>) => { try { localStorage.setItem(KEY, JSON.stringify(v)); } catch { /* private window */ } };
++
++/** Guess the kind of book from the keyword (the customer can change it). */
++function guessType(k: string): string {
++  const t = k.toLowerCase();
++  if (/colou?ring|journal|planner|log ?book|notebook|puzzle|word search|sudoku|maze|activity|sketch|tracker|diary/.test(t)) return /kid|child|toddler|preschool/.test(t) && /activity|workbook/.test(t) ? 'kids' : 'lowcontent';
++  if (/workbook|worksheet|tracing|handwriting|phonics|math|kids|toddler|preschool|kindergarten/.test(t)) return 'kids';
++  if (/romance|enemies to lovers|billionaire|mafia|why choose|rom ?com|second chance/.test(t)) return 'romance';
++  if (/fantasy|litrpg|progression|cultivation|dragon|dungeon|wizard|magic academy/.test(t)) return 'fantasy';
++  if (/novel|mystery|thriller|cozy mystery|detective|horror|sci-?fi|fiction/.test(t)) return 'fiction';
++  return 'nonfiction';
++}
++
++export function openSetup(ctx: UiContext, src: SetupSource = {}): void {
++  if (document.querySelector('.ba-setup')) return;
++  const last = load();
++  const pick: Record<string, string> = {
++    market: last.market || 'us', format: last.format || 'books', pages: last.pages || '2', bookType: guessType(src.keyword ?? ''),
++  };
++  const extras = new Set((last.extras ?? 'platforms,ideas,trademark,reviews').split(',').filter(Boolean));
++
++  const kwIn = h('input', { class: 'ba-setup__in', attrs: { placeholder: 'e.g. gratitude journal for teens', maxlength: '120' } }) as HTMLInputElement;
++  kwIn.value = src.keyword ?? '';
++  kwIn.addEventListener('input', () => { pick.bookType = guessType(kwIn.value); paintType(); });
++
++  const pills = (key: string, opts: Array<[string, string, string?]>, small = false) => {
++    const g = h('div', { class: `ba-pills${small ? ' is-small' : ''}` });
++    const paint = () => g.querySelectorAll('button').forEach((b) => b.classList.toggle('is-on', b.dataset.v === pick[key]));
++    for (const [v, label, sub] of opts) {
++      const b = h('button', { class: 'ba-pill', type: 'button', on: { click: () => { pick[key] = v; paint(); } } }, h('b', { text: label }), ...(sub ? [h('span', { text: sub })] : []));
++      b.dataset.v = v; g.append(b);
++    }
++    paint(); return { el: g, paint };
++  };
++  const types = pills('bookType', TYPES);
++  const paintType = () => types.paint();
++
++  const extraBox = h('div', { class: 'ba-pills' }, ...EXTRAS.map(([v, label, sub]) => {
++    const b = h('button', { class: `ba-pill${extras.has(v) ? ' is-on' : ''}`, type: 'button', on: { click: () => { if (extras.has(v)) extras.delete(v); else extras.add(v); b.classList.toggle('is-on', extras.has(v)); } } }, h('b', { text: label }), h('span', { text: sub }));
++    return b;
++  }));
++
++  const err = h('div', { class: 'ba-setup__err', hidden: true });
++  const start = h('button', { class: 'ui-btn ba-setup__go', type: 'button', text: '🔍 Start the research', on: { click: () => void go() } }) as HTMLButtonElement;
++  const close = () => box.remove();
++  const sec = (n: string, title: string, ...kids: HTMLElement[]) => h('section', { class: 'ba-setup__sec' }, h('h4', {}, h('span', { text: n }), title), ...kids);
++  const box = h('div', { class: 'ba-setup', on: { click: (e) => { if (e.target === box) close(); } } },
++    h('div', { class: 'ba-setup__card', role: 'dialog' },
++      h('div', { class: 'ba-setup__head' }, h('h2', { text: '🌊 New niche research' }), h('span', { text: 'Your team scans Amazon and the web for you' }),
++        h('button', { class: 'ba-setup__x', type: 'button', text: '×', title: 'Close', on: { click: close } })),
++      h('div', { class: 'ba-setup__body' },
++        sec('1', 'Niche keyword', kwIn, h('p', { class: 'ba-setup__hint', text: 'A few words, the way a reader would type them on Amazon.' })),
++        sec('2', 'Marketplace', pills('market', MARKETS.map(([v, l]) => [v, l] as [string, string]), true).el),
++        sec('3', 'Format', pills('format', [['books', '📚 Print books', 'paperback, hardcover, low-content'], ['kindle', '📱 Kindle eBooks']]).el),
++        sec('4', 'Depth', pills('pages', [['1', '⚡ Quick', '1 page · ~20 books'], ['2', '⭐ Standard', '2 pages · ~40 books'], ['4', '🔬 Deep', '4 pages · ~80 books']]).el),
++        sec('5', 'Kind of book', types.el),
++        sec('6', 'Extras', extraBox, h('p', { class: 'ba-setup__hint', text: 'Every extra uses a little more of your Claude plan.' }))),
++      h('div', { class: 'ba-setup__foot' }, err, h('div', { class: 'ba-setup__btns' }, h('button', { class: 'ui-btn', type: 'button', text: 'Cancel', on: { click: close } }), start))));
++  box.addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Escape') close(); if (e.key === 'Enter' && e.target === kwIn) void go(); });
++  document.body.append(box);
++  setTimeout(() => kwIn.focus(), 50);
++
++  async function go(): Promise<void> {
++    const keyword = kwIn.value.trim();
++    if (keyword.length < 3) { err.textContent = 'Type a niche keyword first.'; err.hidden = false; kwIn.focus(); return; }
++    askNotifications(); // so we can tell them when the report is ready
++    start.disabled = true; err.hidden = true; start.textContent = 'Preparing…';
++    save({ market: pick.market, format: pick.format, pages: pick.pages, extras: [...extras].join(',') });
++    const r = await fetch('/api/ba/start', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({
++      keyword, market: pick.market, format: pick.format, pages: Number(pick.pages), bookType: pick.bookType, extras: [...extras], language: navigator.language.startsWith('vi') ? 'Vietnamese' : 'English',
++    }) });
++    const j = (await r.json()) as { dir?: string; title?: string; error?: string };
++    if (!r.ok || !j.dir) { start.disabled = false; start.textContent = '🔍 Start the research'; err.textContent = j.error ?? 'Could not start.'; err.hidden = false; return; }
++    close();
++    window.dispatchEvent(new CustomEvent('ba:chat-project', { detail: j.title }));
++    void newResearch(ctx, `PROJECT: ${j.dir.replace(/\\/g, '/')}/project.json`);
++  }
++}
+diff --git a/client/src/ui/ba-studio.ts b/client/src/ui/ba-studio.ts
+new file mode 100644
+index 0000000..490f908
+--- /dev/null
++++ b/client/src/ui/ba-studio.ts
+@@ -0,0 +1,80 @@
++// OceanFinder: where the customer's niche reports are saved. Asked once on first run; changeable from "My niches".
++import type { UiContext } from './context';
++import { h } from './dom';
++
++export const studio = { path: '', chosen: true, known: false, studios: [] as string[] };
++const listeners = new Set<() => void>();
++export const onStudio = (f: () => void) => listeners.add(f);
++const emit = () => listeners.forEach((f) => f());
++
++export async function refreshStudio(): Promise<void> {
++  try {
++    const j = (await (await fetch('/api/ba/studio')).json()) as { path: string; chosen: boolean; studios?: string[] };
++    Object.assign(studio, { path: j.path, chosen: j.chosen, known: true, studios: j.studios ?? [] }); emit();
++  } catch { /* office offline */ }
++}
++
++const post = async (url: string, body: unknown) => {
++  const r = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
++  return { ok: r.ok, j: (await r.json()) as Record<string, unknown> };
++};
++
++let open: Promise<boolean> | null = null;
++
++/** The "Where should we save your niche reports?" card. Resolves true when a folder is set, false if closed. */
++export function chooseStudio(ctx: UiContext, first = false): Promise<boolean> {
++  if (open) return open;
++  open = new Promise<boolean>((resolve) => {
++    const shown = h('div', { class: 'ba-folder__path', text: studio.path });
++    const err = h('div', { class: 'ba-folder__err', hidden: true });
++    const typed = h('input', { class: 'ba-folder__typed', hidden: true, attrs: { placeholder: 'Type a folder, e.g. D:\\KDP research' } }) as HTMLInputElement;
++    typed.addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Enter') void use(typed.value); });
++    let picked = studio.path;
++    const done = (v: boolean) => { overlay.remove(); open = null; resolve(v); };
++    const busy = (b: boolean) => overlay.querySelectorAll('button').forEach((x) => ((x as HTMLButtonElement).disabled = b));
++    const use = async (folder: string) => {
++      if (!folder.trim()) return;
++      busy(true); err.hidden = true;
++      const { ok, j } = await post('/api/ba/studio', { path: folder });
++      busy(false);
++      if (!ok) { err.textContent = String(j.error ?? 'Could not use this folder.'); err.hidden = false; return; }
++      Object.assign(studio, { path: String(j.path), chosen: true, known: true, studios: (j.studios as string[]) ?? studio.studios }); emit();
++      ctx.announce(`Reports will be saved in ${studio.path}`);
++      done(true);
++    };
++    const pick = async () => {
++      busy(true); err.hidden = true;
++      const { j } = await post('/api/ba/studio/pick', {});
++      busy(false);
++      if (j.unsupported) { typed.hidden = false; typed.focus(); return; }
++      if (typeof j.path === 'string') { picked = j.path; shown.textContent = /oceanfinder$/i.test(picked.replace(/[\\/]+$/, '')) ? picked : `${picked.replace(/[\\/]+$/, '')}${picked.includes('\\') ? '\\' : '/'}OceanFinder`; }
++    };
++    const overlay = h('div', { class: 'ba-folder' },
++      h('div', { class: 'ba-folder__card', role: 'dialog' },
++        h('div', { class: 'ba-folder__icon', text: '📁' }),
++        h('h2', { text: first ? 'Where should we save your niche reports?' : 'Change the reports folder' }),
++        h('p', { text: 'Every niche report, Books.csv and Keywords.csv goes into this folder (one sub-folder per niche). You can change it later.' }),
++        shown, typed, err,
++        h('div', { class: 'ba-folder__btns' },
++          h('button', { class: 'ui-btn ba-folder__ok', type: 'button', text: '✓ Save here', on: { click: () => void use(typed.hidden ? picked : typed.value) } }),
++          h('button', { class: 'ui-btn', type: 'button', text: 'Choose another folder…', on: { click: () => void pick() } }),
++          ...(first ? [] : [h('button', { class: 'ui-btn ba-folder__cancel', type: 'button', text: 'Cancel', on: { click: () => done(false) } })]))));
++    document.body.append(overlay);
++  });
++  return open;
++}
++
++/** Ask on first run (once the office knows the folder). */
++export function firstRunStudio(ctx: UiContext): void {
++  void refreshStudio().then(() => { if (studio.known && !studio.chosen) void chooseStudio(ctx, true); });
++}
++
++/** Little line under "My niches": where they are saved + Change. */
++export function studioLine(ctx: UiContext): HTMLElement {
++  const where = h('span', { class: 'ba-where__path' });
++  const el = h('div', { class: 'ba-where' }, h('span', { text: '📁 ' }), where,
++    h('button', { class: 'ba-where__change', type: 'button', text: 'Change', on: { click: () => void chooseStudio(ctx) } }));
++  const paint = () => { where.textContent = '\u200E' + studio.path + '\u200E'; where.title = studio.path; };
++  onStudio(paint); paint();
++  return el;
++}
+diff --git a/client/src/ui/ba-teamdm.ts b/client/src/ui/ba-teamdm.ts
+new file mode 100644
+index 0000000..c38ffad
+--- /dev/null
++++ b/client/src/ui/ba-teamdm.ts
+@@ -0,0 +1,131 @@
++// OceanFinder: chat windows with team members (Market Scout, Data Analyst...), docked next to the Director's chat.
++// • Busy member → automatic "I'm busy" reply: no Claude, no usage, the work is never interrupted.
++// • Free member → a short real answer about their specialty (Claude Haiku, one question at a time, no tools).
++// Changes to a research always go through the Director.
++import type { AgentInfo } from '../../../shared/types';
++import type { UiContext } from './context';
++import { h } from './dom';
++import { friendly } from './ba-friendly';
++
++const TEAM: Record<string, string> = {
++  'Market Scout': '🛒', 'Keyword Researcher': '🔑', 'Trend Scout': '🌐', 'Season Checker': '📅', 'Review Auditor': '⭐', 'Data Analyst': '📊', 'Title Strategist': '✍️', 'Trademark Checker': '🛡', 'Report Writer': '📄',
++};
++export const isTeamMember = (a: AgentInfo | undefined): boolean => !!a && a.name in TEAM && (a.kind === 'sub' || a.id.startsWith('ba:'));
++
++type Msg = { me: boolean; text: string; auto?: boolean };
++const logs = new Map<string, Msg[]>();
++const windows: TeamChat[] = [];
++
++/** The member as the office sees them right now (a working helper first, else the free resident). */
++function memberNow(ctx: UiContext, name: string): AgentInfo | undefined {
++  const all = (ctx.store.snapshot?.agents ?? []).filter((a) => a.name === name && isTeamMember(a));
++  return all.find((a) => a.kind === 'sub' && (a.status === 'working' || a.status === 'shell' || a.status === 'waiting')) ?? all[0];
++}
++const isBusy = (a: AgentInfo | undefined) => !!a && (a.status === 'working' || a.status === 'shell' || a.status === 'waiting');
++
++class TeamChat {
++  readonly el: HTMLElement;
++  private list: HTMLElement;
++  private input: HTMLTextAreaElement;
++  private status: HTMLElement;
++  private typing: HTMLElement;
++  private thinking = false;
++
++  constructor(private ctx: UiContext, readonly name: string) {
++    this.list = h('div', { class: 'ba-chat__list' });
++    this.status = h('span', { class: 'ba-chat__status' });
++    this.typing = h('div', { class: 'ba-msg ba-msg--bot ba-typing', hidden: true }, h('span'), h('span'), h('span'));
++    this.input = h('textarea', { class: 'ba-chat__input', attrs: { rows: '1', placeholder: `Ask ${name} something…`, maxlength: '600' } }) as HTMLTextAreaElement;
++    this.input.addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); void this.send(); } });
++    this.input.addEventListener('keyup', (e) => e.stopPropagation());
++    const min = h('button', { class: 'ba-chat__x', type: 'button', text: '▾', title: 'Minimize', on: { click: (e) => { e.stopPropagation(); this.toggle(); } } });
++    const head = h('div', { class: 'ba-chat__head' },
++      h('div', { class: 'ba-chat__who' }, h('b', { text: `${TEAM[name]} ${name}` }), this.status), min,
++      h('button', { class: 'ba-chat__x', type: 'button', text: '×', title: 'Close', on: { click: (e) => { e.stopPropagation(); this.close(); } } }));
++    head.addEventListener('click', () => { if (this.el.classList.contains('is-min')) this.toggle(true); });
++    this.el = h('section', { class: 'ba-chat ba-tchat' }, head, this.list, this.typing,
++      h('div', { class: 'ba-chat__compose' }, this.input, h('button', { class: 'ui-btn ba-chat__send', type: 'button', text: 'Send', on: { click: () => void this.send() } })),
++      h('div', { class: 'ba-tchat__note', text: 'Talks about their job · busy = automatic reply (no usage) · changes go through the Director' }));
++    document.body.append(this.el);
++    this.paint(); this.tick();
++  }
++
++  tick(): void {
++    const a = memberNow(this.ctx, this.name);
++    const busy = isBusy(a);
++    this.status.textContent = busy ? `busy — ${friendly(this.name, a?.activity?.text ?? '').toLowerCase()}` : 'free to chat';
++    this.status.className = `ba-chat__status is-${busy ? 'working' : 'idle'}`;
++  }
++
++  toggle(show?: boolean): void {
++    const open = show === undefined ? this.el.classList.contains('is-min') : show;
++    this.el.classList.toggle('is-min', !open);
++    if (open) { this.el.classList.remove('has-new'); this.input.focus(); }
++  }
++
++  close(): void { this.el.remove(); windows.splice(windows.indexOf(this), 1); layout(); }
++
++  private paint(): void {
++    const log = logs.get(this.name) ?? [];
++    const hello = h('div', { class: 'ba-msg ba-msg--bot', text: `Hi! I'm the ${this.name} ${TEAM[this.name]} Ask me anything about my job.` });
++    this.list.replaceChildren(hello, ...log.map((m) => h('div', { class: `ba-msg ${m.me ? 'ba-msg--me' : 'ba-msg--bot'}${m.auto ? ' is-auto' : ''}`, text: m.text })));
++    requestAnimationFrame(() => { this.list.scrollTop = this.list.scrollHeight; });
++  }
++
++  private push(m: Msg): void {
++    const log = logs.get(this.name) ?? []; logs.set(this.name, log); log.push(m); this.paint();
++    if (!m.me && this.el.classList.contains('is-min')) this.el.classList.add('has-new');
++  }
++
++  private async send(): Promise<void> {
++    const text = this.input.value.trim(); if (!text || this.thinking) return;
++    this.input.value = '';
++    const history = (logs.get(this.name) ?? []).filter((m) => !m.auto).slice(-8);
++    this.push({ me: true, text });
++    const a = memberNow(this.ctx, this.name);
++    if (isBusy(a)) {
++      const doing = friendly(this.name, a?.activity?.text ?? '').replace(/…$/, '').toLowerCase() || 'working on your research';
++      setTimeout(() => this.push({ me: false, auto: true, text: `Sorry, I'm busy right now — ${doing} 🎧. I'll answer when I'm done! For changes to the research, tell the Director.` }), 600);
++      return;
++    }
++    this.thinking = true; this.typing.hidden = false;
++    try {
++      const r = await fetch('/api/ba/ask', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: this.name, message: text, history }) });
++      const j = (await r.json()) as { text?: string; error?: string };
++      this.push({ me: false, text: j.text ?? `Sorry, I can't answer right now (${j.error ?? 'error'}). Try again in a moment, or ask the Director.` });
++    } catch { this.push({ me: false, text: 'Sorry, I can’t answer right now.' }); }
++    this.thinking = false; this.typing.hidden = true;
++  }
++}
++
++/** Stack the team windows to the left of the Director's chat. */
++function layout(): void {
++  windows.forEach((w, i) => { w.el.style.right = `${16 + 472 + i * 352}px`; });
++}
++
++export function openTeamChat(ctx: UiContext, name: string): void {
++  const open = windows.find((w) => w.name === name);
++  if (open) { open.toggle(true); return; }
++  if (windows.length >= 2) windows[0].close();
++  const w = new TeamChat(ctx, name);
++  windows.push(w); layout(); w.toggle(true);
++}
++
++setInterval(() => windows.forEach((w) => w.tick()), 2000);
++
++/** Section in a team member's card: one button that opens their chat window. */
++export class TeamDM {
++  readonly el: HTMLElement;
++  private name = '';
++  constructor(private ctx: UiContext) {
++    const btn = h('button', { class: 'ui-btn ba-dm__open', type: 'button', on: { click: () => openTeamChat(this.ctx, this.name) } });
++    this.el = h('section', { class: 'ui-sec ba-dm', hidden: true }, btn);
++    this.btn = btn;
++  }
++  private btn: HTMLElement;
++  render(a: AgentInfo | undefined): void {
++    const on = isTeamMember(a);
++    this.el.hidden = !on;
++    if (on && a) { this.name = a.name; this.btn.textContent = `💬 Chat with ${a.name}`; }
++  }
++}
+diff --git a/client/src/ui/ba.ts b/client/src/ui/ba.ts
+new file mode 100644
+index 0000000..70e3ad1
+--- /dev/null
++++ b/client/src/ui/ba.ts
+@@ -0,0 +1,213 @@
++// OceanFinder UI: Claude sign-in state, "Sign in" / "New research" actions, and the "My niches" list.
++import type { UiContext } from './context';
++import type { AgentInfo, PtyInfo } from '../../../shared/types';
++import { h } from './dom';
++import { onStudio as onStudioChange, refreshStudio, studioLine } from './ba-studio';
++import { openSetup } from './ba-setup';
++
++export const auth = { known: false, loggedIn: false, email: '' as string | undefined };
++const listeners = new Set<() => void>();
++export const onAuth = (f: () => void) => listeners.add(f);
++
++export async function refreshAuth(fresh = false): Promise<void> {
++  try {
++    const r = await fetch('/api/ba/auth' + (fresh ? '?fresh=1' : ''));
++    const j = (await r.json()) as { loggedIn: boolean; email?: string };
++    const changed = !auth.known || j.loggedIn !== auth.loggedIn;
++    Object.assign(auth, { known: true, loggedIn: !!j.loggedIn, email: j.email });
++    if (changed) listeners.forEach((f) => f());
++  } catch { /* office offline */ }
++}
++
++/** Sign in to Claude without showing any terminal: a small card, the browser page does the rest. */
++export function startLogin(ctx: UiContext): void {
++  if (document.querySelector('.ba-login')) return;
++  const before = new Set((ctx.store.snapshot?.ptys ?? []).map((p) => p.id));
++  void ctx.terminals?.newSession('@studio', undefined, undefined, true)
++    .then(() => setTimeout(() => ctx.terminals?.close(), 50))
++    .catch((e: Error) => ctx.announce(e.message));
++  const loginPty = () => (ctx.store.snapshot?.ptys ?? []).filter((p) => !before.has(p.id) && p.exitedAt === undefined).sort((x, y) => y.startedAt - x.startedAt)[0];
++  const code = h('input', { class: 'ba-login__code', attrs: { placeholder: 'Paste the code here (only if the page shows one)' } }) as HTMLInputElement;
++  const msg = h('div', { class: 'ba-login__msg' });
++  const send = async () => {
++    const p = loginPty(); const v = code.value.trim();
++    if (!p || !v) return;
++    await fetch(`/api/pty/${encodeURIComponent(p.id)}/input`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ data: v + '\r' }) });
++    code.value = ''; msg.textContent = 'Code sent — finishing…';
++  };
++  code.addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Enter') void send(); });
++  const box = h('div', { class: 'ba-confirm is-fixed ba-login' },
++    h('div', { class: 'ba-confirm__card' },
++      h('div', { class: 'ba-confirm__icon', text: '🔑' }),
++      h('h3', { text: 'Sign in to Claude' }),
++      h('p', { text: 'A sign-in page just opened in your browser. Sign in with your Claude account (Pro or Max) and click “Authorize”.' }),
++      h('div', { class: 'ba-login__row' }, code, h('button', { class: 'ui-btn ba-confirm__go', type: 'button', text: 'Send', on: { click: () => void send() } })),
++      msg,
++      h('div', { class: 'ba-confirm__btns' },
++        h('button', { class: 'ui-btn', type: 'button', text: 'The page did not open', title: 'Show Claude’s own sign-in window (it has the link)', on: { click: () => { const p = loginPty(); if (p) ctx.terminals?.open(p.agentId); } } }),
++        h('button', { class: 'ui-btn', type: 'button', text: 'Cancel', on: { click: () => { done(); const p = loginPty(); if (p) void fetch(`/api/pty/${encodeURIComponent(p.id)}/close`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }).catch(() => undefined); } } }))));
++  box.addEventListener('keydown', (e) => e.stopPropagation());
++  document.body.append(box);
++  let n = 0;
++  const t = setInterval(() => {
++    void refreshAuth(true).then(() => {
++      if (!auth.loggedIn) return;
++      done(); ctx.terminals?.close(); ctx.announce(`✓ Claude connected${auth.email ? ' as ' + auth.email : ''}`);
++    });
++    if (++n > 300) done();
++  }, 2000);
++  function done() { clearInterval(t); box.remove(); }
++}
++
++/** The Director that is running right now (a live Claude window in the office), if any. */
++export function liveDirector(ctx: UiContext): { agent: AgentInfo; pty: PtyInfo } | undefined {
++  const snap = ctx.store.snapshot;
++  for (const pty of snap?.ptys ?? []) {
++    if (pty.exitedAt !== undefined) continue;
++    const agent = snap?.agents.find((a) => a.id === pty.agentId && a.kind === 'main');
++    if (agent) return { agent, pty };
++  }
++  return undefined;
++}
++
++/** Small yes/no box over the office. */
++export function confirmBox(o: { icon: string; title: string; text: string; yes: string; no: string; danger?: boolean }): Promise<boolean> {
++  return new Promise((resolve) => {
++    const done = (v: boolean) => { box.remove(); resolve(v); };
++    const no = h('button', { class: 'ui-btn', type: 'button', text: o.no, on: { click: () => done(false) } }) as HTMLButtonElement;
++    const box = h('div', { class: 'ba-confirm is-fixed', on: { click: (e) => { if (e.target === box) done(false); } } },
++      h('div', { class: 'ba-confirm__card', role: 'alertdialog' },
++        h('div', { class: 'ba-confirm__icon', text: o.icon }), h('h3', { text: o.title }), h('p', { text: o.text }),
++        h('div', { class: 'ba-confirm__btns' }, no, h('button', { class: `ui-btn ${o.danger ? 'ba-confirm__yes' : 'ba-confirm__go'}`, type: 'button', text: o.yes, on: { click: () => done(true) } }))));
++    box.addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Escape') done(false); });
++    document.body.append(box); no.focus();
++  });
++}
++
++async function projectOf(sessionId: string): Promise<{ slug: string; title: string } | undefined> {
++  try { return ((await (await fetch('/api/ba/projects')).json()) as { projects: Array<{ slug: string; title: string; session?: string }> }).projects.find((p) => p.session === sessionId); } catch { return undefined; }
++}
++
++/**
++ * One Director in the office, one conversation per project: before the Director starts on something else,
++ * the current conversation is closed (asking first if it is still working). Resolves false if the customer keeps it.
++ */
++export async function freeDirector(ctx: UiContext, keepSession?: string): Promise<boolean> {
++  const live = liveDirector(ctx);
++  if (!live || (keepSession && live.agent.sessionId === keepSession)) return true;
++  const busy = live.agent.status === 'working' || live.agent.status === 'waiting' || (live.agent.status as string) === 'shell';
++  if (busy) {
++    const p = await projectOf(live.agent.sessionId);
++    const ok = await confirmBox({ icon: '🧭', title: `The Director is still working${p ? ` on “${p.title}”` : ''}`,
++      text: 'Wait until it is finished, or stop it now and start the new one? (What is done so far stays in your Projects.)',
++      yes: 'Stop it and continue', no: 'Wait', danger: true });
++    if (!ok) return false;
++  }
++  await ctx.terminals?.stop(live.agent.id).catch(() => undefined);
++  window.dispatchEvent(new Event('ba:chat-reset'));
++  return true;
++}
++
++function startSession(ctx: UiContext, prompt?: string, resume?: string): void {
++  // the customer talks to the Director in the chat; the raw Claude window stays hidden
++  window.dispatchEvent(new Event('ba:chat-open'));
++  void ctx.terminals?.newSession('@studio', undefined, prompt, false, resume)
++    .then(() => setTimeout(() => { ctx.terminals?.close(); ctx.select(null); }, 400))
++    .catch((e: Error) => ctx.announce(e.message));
++}
++
++/**
++ * New research. Without content: open the "New research" window (keyword, marketplace, extras). With content
++ * ("PROJECT: ...", "DISCOVER: ...", "COMPARE: ...", "CHAT: ..."): end the previous conversation and start a fresh one with it.
++ */
++export async function newResearch(ctx: UiContext, extra = ''): Promise<void> {
++  if (auth.known && !auth.loggedIn) { ctx.announce('Sign in to Claude first.'); return startLogin(ctx); }
++  if (!extra.trim()) { openSetup(ctx); return; }
++  if (!(await freeDirector(ctx))) return;
++  startSession(ctx, `/oceanfinder:oceanfinder ${extra.trim()}`);
++}
++
++/** Reopen a past conversation without changing the chat (the chat already shows it). */
++export async function resumeSession(ctx: UiContext, session: string): Promise<boolean> {
++  if (auth.known && !auth.loggedIn) { ctx.announce('Sign in to Claude first.'); startLogin(ctx); return false; }
++  if (!(await freeDirector(ctx, session))) return false;
++  startSession(ctx, undefined, session);
++  return true;
++}
++
++/** Reopen a research's own conversation with the Director (other filters, a long-tail keyword, redo one part...). */
++export async function continueProject(ctx: UiContext, p: { slug: string; title: string; session?: string }): Promise<void> {
++  if (auth.known && !auth.loggedIn) { ctx.announce('Sign in to Claude first.'); return startLogin(ctx); }
++  const live = liveDirector(ctx);
++  if (live && p.session && live.agent.sessionId === p.session) { window.dispatchEvent(new Event('ba:chat-open')); return; }
++  if (!(await freeDirector(ctx))) return;
++  window.dispatchEvent(new CustomEvent('ba:chat-project', { detail: p.title }));
++  if (p.session) startSession(ctx, undefined, p.session);
++  else startSession(ctx, `/oceanfinder:oceanfinder CONTINUE: ${p.slug}`);
++}
++
++/** Top-bar chip: "🔑 Sign in to Claude" (logged out) or "✓ Claude connected" — click it for the account menu. */
++export function authChip(ctx: UiContext): HTMLElement {
++  const el = h('button', { class: 'ui-btn ba-auth', type: 'button', on: { click: (e) => { e.stopPropagation(); if (!auth.loggedIn) return startLogin(ctx); toggleMenu(); } } });
++  let menu: HTMLElement | null = null;
++  const close = () => { menu?.remove(); menu = null; };
++  const toggleMenu = () => {
++    if (menu) return close();
++    const r = el.getBoundingClientRect();
++    menu = h('div', { class: 'ba-acct', style: `top:${r.bottom + 6}px;left:${Math.max(8, r.left - 60)}px`, on: { click: (e) => e.stopPropagation() } },
++      h('div', { class: 'ba-acct__who' }, h('b', { text: 'Claude account' }), h('span', { text: auth.email || 'Signed in' })),
++      h('button', { class: 'ba-acct__item', type: 'button', text: '🔄 Switch to another account', on: { click: () => { close(); void signOut(ctx, true); } } }),
++      h('button', { class: 'ba-acct__item is-danger', type: 'button', text: '🚪 Sign out', on: { click: () => { close(); void signOut(ctx, false); } } }));
++    document.body.append(menu);
++  };
++  document.addEventListener('click', close);
++  const paint = () => {
++    el.classList.toggle('is-out', auth.known && !auth.loggedIn);
++    el.textContent = !auth.known ? '…' : auth.loggedIn ? '✓ Claude ▾' : '🔑 Sign in to Claude';
++    el.title = auth.loggedIn ? `Signed in${auth.email ? ' as ' + auth.email : ''} — click to switch account or sign out` : 'Connect your Claude account (Pro or Max)';
++  };
++  onAuth(paint); paint();
++  void refreshAuth(); setInterval(() => void refreshAuth(), 20000);
++  return el;
++}
++
++/** Sign out of Claude (asks first); `thenLogin` = switch account (sign in again right after). */
++async function signOut(ctx: UiContext, thenLogin: boolean): Promise<void> {
++  const ok = await confirmBox({ icon: thenLogin ? '🔄' : '🚪', title: thenLogin ? 'Switch Claude account?' : 'Sign out of Claude?',
++    text: thenLogin ? 'You will be signed out, then a sign-in page opens so you can use another Claude account (Pro or Max). Your reports stay as they are.'
++      : 'The team stops working until you sign in again. Your reports stay as they are.',
++    yes: thenLogin ? 'Switch account' : 'Sign out', no: 'Cancel', danger: !thenLogin });
++  if (!ok) return;
++  if (!(await freeDirector(ctx))) return;
++  const r = await fetch('/api/ba/auth/logout', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
++  if (!r.ok) { ctx.announce(((await r.json()) as { error?: string }).error ?? 'Could not sign out.'); return; }
++  await refreshAuth(true);
++  ctx.announce('Signed out of Claude.');
++  if (thenLogin) startLogin(ctx);
++}
++
++interface Project { slug: string; title: string; keyword: string; stage: string; report: boolean; score?: number; progress?: { pct: number; now: string } }
++const STAGE: Record<string, string> = { researching: '🔎 Researching', analysing: '📊 Analysing', ideas: '✍️ Finishing', done: '✅ Report ready' };
++
++/** Sidebar section listing the customer's niche researches with their score. */
++export function videosPanel(ctx: UiContext): HTMLElement {
++  const list = h('ul', { class: 'ba-videos__list' });
++  const empty = h('p', { class: 'ba-videos__empty', text: 'No researches yet. Press 🔍 New research to check your first niche.' });
++  let last = '';
++  const paint = (ps: Project[]) => {
++    const key = JSON.stringify(ps); if (key === last) return; last = key;
++    list.replaceChildren(...ps.map((p) => h('li', { class: 'ba-video' },
++      h('div', { class: 'ba-video__title', text: (p.score != null ? `${p.score}/100 · ` : '') + (p.keyword || p.title) }),
++      h('div', { class: `ba-video__stage is-${p.stage}`, text: p.progress && p.progress.pct < 100 ? `${p.progress.now} · ${p.progress.pct}%` : STAGE[p.stage] ?? p.stage }),
++      ...(p.progress && p.progress.pct < 100 ? [h('div', { class: 'ba-prog__bar is-small' }, h('i', { style: `width:${p.progress.pct}%` }))] : []),
++      h('div', { class: 'ba-video__btns' },
++        h('button', { class: 'ui-btn', type: 'button', text: p.report ? '📊 Report' : '📂 Open', on: { click: () => window.dispatchEvent(new CustomEvent('ba:report-open', { detail: p.slug })) } })))));
++    empty.hidden = ps.length > 0;
++  };
++  const poll = async () => { try { const r = await fetch('/api/ba/projects'); paint(((await r.json()) as { projects: Project[] }).projects); } catch { /* */ } };
++  void poll(); setInterval(() => void poll(), 4000);
++  void refreshStudio();
++  onStudioChange(() => { last = ''; void poll(); });
++  return h('section', { class: 'ba-videos' }, h('h2', { class: 'ba-videos__head' }, 'My niches', h('button', { class: 'ba-videos__all', type: 'button', text: 'See all →', on: { click: () => window.dispatchEvent(new Event('ba:projects-open')) } })), studioLine(ctx), empty, list,
++    h('h2', { class: 'ba-videos__head ba-team', text: 'Team' }));
++}
+diff --git a/client/src/ui/context.ts b/client/src/ui/context.ts
+index 3af68f4..ed1b67e 100644
+--- a/client/src/ui/context.ts
++++ b/client/src/ui/context.ts
+@@ -27,7 +27,11 @@ export interface TerminalRouter {
+   /** Terminal interativo ligado (abrir sessões novas, assumir, encerrar). */
+   readonly interactiveEnabled: boolean;
+   /** Sessão nova do Claude Code na pasta, aberta no terminal interativo. */
+-  newSession(cwd: string, account?: string): Promise<void>;
++  newSession(cwd: string, account?: string, prompt?: string, login?: boolean, resume?: string): Promise<void>;
++  /** Book Agency: hide the terminal window (the session keeps running). */
++  close(): void;
++  /** Book Agency: end a session (the Director of the previous project). */
++  stop(agentId: string): Promise<void>;
+ }
+ 
+ export type HelpSection = 'usage' | 'codex';
+diff --git a/client/src/ui/drawer.ts b/client/src/ui/drawer.ts
+index 177cc4c..fa19872 100644
+--- a/client/src/ui/drawer.ts
++++ b/client/src/ui/drawer.ts
+@@ -4,6 +4,7 @@ import type { Activity, AgentInfo, FeedItem, RoomInfo, ShellJob, TaskItem } from
+ import { roomTheme } from '../art';
+ import { createAvatarPlaceholder, updateAvatar } from './avatar';
+ import { CharacterEditor } from './character-editor';
++import { isTeamMember, TeamDM } from './ba-teamdm';
+ import { MessageComposer } from './composer';
+ import { ReplySection } from './reply';
+ import type { UiComponent, UiContext } from './context';
+@@ -247,6 +248,8 @@ class AgentView {
+   /** Mandar mensagem ao agente principal pelo KoJi (plugin habblaud-mensagens). */
+   private composer: MessageComposer;
+   private msgSec: ReturnType<typeof section>;
++  /** Book Agency: auto-reply messages with team members */
++  private teamDm: TeamDM;
+   private tasksSec: ReturnType<typeof section>;
+   private tasksBar: HTMLElement;
+   private tasks: KeyedList<TaskItem>;
+@@ -359,6 +362,7 @@ class AgentView {
+     const nowSec = section(tr('Agora'), h('div', { class: 'ui-now' }, this.actIcon, h('div', { class: 'ui-now__body' }, this.actText, this.actTime)), this.actDetails);
+     this.reply = new ReplySection(ctx, () => this.toggleTerminal());
+     this.composer = new MessageComposer(ctx, 'drawer');
++    this.teamDm = new TeamDM(ctx);
+     this.msgSec = section(tr('Mandar mensagem'), this.composer.el);
+     // No celular a caixa fica presa no rodapé da gaveta enquanto a conversa rola (styles.css, .ui-sec--msg).
+     this.msgSec.el.classList.add('ui-sec--msg');
+@@ -416,6 +420,7 @@ class AgentView {
+       statusRow,
+       // Mandar mensagem logo acima do terminal, e a última resposta logo abaixo: dá para escrever sem rolar.
+       this.msgSec.el,
++      this.teamDm.el,
+       this.termBtn,
+       this.termWhy,
+       this.reply.el,
+@@ -621,7 +626,8 @@ class AgentView {
+     setText(this.actDetail, detail);
+ 
+     // Mandar mensagem: só para principais presentes (com o recurso ligado e a página local; sem o plugin, a dica).
+-    setHidden(this.msgSec.el, this.composer.render(live, this.id) === 'off');
++    setHidden(this.msgSec.el, this.composer.render(live, this.id) === 'off' || isTeamMember(a));
++    this.teamDm.render(a);
+ 
+     // Vida social (personalidade, carteira, rodas): só de quem está no escritório.
+     if (live) this.social.render(a.id, now);
+diff --git a/client/src/ui/feed.ts b/client/src/ui/feed.ts
+index 7ef4031..e524bdb 100644
+--- a/client/src/ui/feed.ts
++++ b/client/src/ui/feed.ts
+@@ -1,3 +1,4 @@
++import { friendly } from './ba-friendly';
+ // Feed de atividade (painel inferior recolhível): últimos eventos do escritório, do mais antigo ao mais recente.
+ import { partsKey } from '../../../shared/appearance';
+ import type { AgentInfo, FeedItem } from '../../../shared/types';
+@@ -125,7 +126,7 @@ export class FeedPanel implements UiComponent {
+     }
+ 
+     const latest = pending[pending.length - 1] ?? visible[visible.length - 1];
+-    setText(this.ticker, latest ? `${latest.agentName}: ${latest.activity.icon} ${latest.activity.text}` : '');
++    setText(this.ticker, latest ? `${latest.agentName}: ${latest.activity.icon} ${friendly(latest.agentName, latest.activity.text)}` : '');
+     this.toggleBtn.innerHTML = open ? ICONS.chevronDown : ICONS.chevronUp;
+     const label = open ? tr('Recolher feed ( ] )') : tr('Abrir feed ( ] )');
+     setAttr(this.toggleBtn, 'aria-label', label);
+@@ -224,7 +225,7 @@ export class FeedPanel implements UiComponent {
+     setHidden(chip, !acc);
+     setText(room, f.roomName);
+     setText(icon, f.activity.icon);
+-    setText(text, f.activity.text);
++    setText(text, friendly(f.agentName, f.activity.text));
+     li.classList.toggle('is-error', !!f.activity.error);
+     li.classList.toggle('is-social', f.id.startsWith('social:'));
+     // Fim de um shell (✅ terminou / ❌ falhou ou foi interrompido): linha com destaque próprio.
+diff --git a/client/src/ui/index.ts b/client/src/ui/index.ts
+index fb875c7..98ff8a3 100644
+--- a/client/src/ui/index.ts
++++ b/client/src/ui/index.ts
+@@ -173,7 +173,12 @@ export function createUI(root: HTMLElement, store: OfficeStore, world: WorldApi)
+     get interactiveEnabled() {
+       return pty.enabled;
+     },
+-    newSession: (cwd, account) => pty.newSession(cwd, account),
++    newSession: (cwd, account, prompt, login, resume) => pty.newSession(cwd, account, prompt, login, resume),
++    stop: (id) => pty.stop(id),
++    close() {
++      pty.close();
++      terminal.close();
++    },
+     open(id, opener) {
+       const readOnly = !!store.snapshot?.meta.terminal && !store.replaying;
+       if (pty.ptyOf(id) || (pty.enabled && !readOnly && ctx.agent(id)?.kind === 'main')) pty.openAgent(id);
+diff --git a/client/src/ui/notify.ts b/client/src/ui/notify.ts
+index 56580b6..d8e21a7 100644
+--- a/client/src/ui/notify.ts
++++ b/client/src/ui/notify.ts
+@@ -7,7 +7,7 @@ import type { UiComponent, UiContext } from './context';
+ import { computeCounters } from './model';
+ import { tr } from '../../../shared/i18n';
+ 
+-const BASE_TITLE = 'KoJi';
++const BASE_TITLE = 'OceanFinder';
+ 
+ export type NotificationState = 'unsupported' | 'default' | 'granted' | 'denied';
+ 
+diff --git a/client/src/ui/overlays.ts b/client/src/ui/overlays.ts
+index c78ceac..bced670 100644
+--- a/client/src/ui/overlays.ts
++++ b/client/src/ui/overlays.ts
+@@ -1,3 +1,4 @@
++import { auth, newResearch, onAuth, startLogin } from './ba';
+ // Camadas de estado: splash de carregamento, escritório vazio e aviso de conexão perdida.
+ import type { UiComponent, UiContext } from './context';
+ import { h, prefersReducedMotion, setHidden, setText } from './dom';
+@@ -91,7 +92,8 @@ export class EmptyState implements UiComponent {
+     });
+     art.append(img);
+     this.hint = h('p', { class: 'ui-empty__text' });
+-    this.demoBtn = h('button', { class: 'ui-btn ui-btn--primary', type: 'button', text: tr('Ver demonstração'), on: { click: () => void this.startDemo() } });
++    this.demoBtn = h('button', { class: 'ui-btn ui-btn--primary ba-newvideo', type: 'button', text: '🔍 New research', on: { click: () => (auth.known && !auth.loggedIn ? startLogin(this.ctx) : void newResearch(this.ctx)) } });
++    onAuth(() => this.ctx.invalidate());
+     this.el = h(
+       'section',
+       { class: 'ui-empty', hidden: true, attrs: { 'aria-labelledby': 'ui-empty-title' } },
+@@ -105,11 +107,15 @@ export class EmptyState implements UiComponent {
+   render(): void {
+     const { store } = this.ctx;
+     const snap = store.snapshot;
+-    const show = officeIsEmpty(this.ctx);
++    // OceanFinder: only shown while Claude isn't connected yet (step 1: sign in); otherwise the chat is the start
++    const show = officeIsEmpty(this.ctx) && auth.known && !auth.loggedIn;
+     setHidden(this.el, !show);
+     if (!show || !snap) return;
+     setText(this.hint, emptyOfficeHint(snap.accounts));
+     this.demoBtn.disabled = this.busy;
++    const out = auth.known && !auth.loggedIn;
++    setText(this.demoBtn, out ? '🔑 Step 1: Sign in to Claude' : '🔍 New research');
++    if (out) setText(this.hint, 'Connect your Claude account (Pro or Max) once. Then press New research and type a niche keyword.');
+     setHidden(this.demoBtn, store.mock);
+   }
+ 
+diff --git a/client/src/ui/prefs.ts b/client/src/ui/prefs.ts
+index 387a321..d24ab1e 100644
+--- a/client/src/ui/prefs.ts
++++ b/client/src/ui/prefs.ts
+@@ -30,7 +30,7 @@ export const DEFAULT_PREFS: UiPrefs = {
+   bubbles: DEFAULT_WORLD_OPTIONS.bubbles,
+   liveliness: DEFAULT_WORLD_OPTIONS.liveliness,
+   daylight: 'auto',
+-  theme: 'auto',
++  theme: 'christmas',
+   sound: false,
+   sounds: DEFAULT_SOUND_SETTINGS,
+   browserNotifications: false,
+diff --git a/client/src/ui/pty.ts b/client/src/ui/pty.ts
+index b34ed3a..0dcf5f2 100644
+--- a/client/src/ui/pty.ts
++++ b/client/src/ui/pty.ts
+@@ -32,7 +32,7 @@ export interface PtyControl {
+   openAgent(agentId: string): void;
+   close(): void;
+   takeover(agentId: string): Promise<void>;
+-  newSession(cwd: string, account?: string): Promise<void>;
++  newSession(cwd: string, account?: string, prompt?: string, login?: boolean, resume?: string): Promise<void>;
+   stop(agentId: string): Promise<void>;
+ }
+ 
+@@ -91,7 +91,7 @@ export class PtyPanel implements UiComponent, PtyControl {
+       this.awayTitle,
+       h('p', { class: 'ui-muted', text: tr('Use "Assumir daqui" (no topo) para encerrar lá e continuar a mesma conversa nesta janela, podendo digitar.') }),
+     );
+-    this.el = h('section', { class: 'ui-term ui-pty', role: 'dialog', hidden: true, attrs: { 'aria-label': tr('Terminal') } }, bar, this.tabs.el, this.screen, this.away);
++    this.el = h('section', { class: 'ui-term ui-pty', role: 'dialog', hidden: true, attrs: { 'aria-label': tr('Terminal') } }, bar, this.hint, this.tabs.el, this.screen, this.away);
+     // Teclas digitadas no terminal são do Claude Code, não dos atalhos do escritório.
+     this.el.addEventListener('keydown', (e) => e.stopPropagation());
+     this.movable = new Movable(this.el, bar, { key: 'habblaud.move.term', enabled: () => !ctx.isNarrow(), onMove: () => this.pane?.refit(true) });
+@@ -144,8 +144,14 @@ export class PtyPanel implements UiComponent, PtyControl {
+     if (p) this.show(p, true);
+   }
+ 
+-  async newSession(cwd: string, account?: string): Promise<void> {
+-    const p = await createPty(cwd, account);
++  /** Book Agency: a one-line help above the Claude window (different while signing in). */
++  private hint = h('div', { class: 'ba-termhint' });
++
++  async newSession(cwd: string, account?: string, prompt?: string, login?: boolean, resume?: string): Promise<void> {
++    this.hint.textContent = login
++      ? '🔑 A sign-in page opened in your browser: sign in with your Claude account (Pro or Max). If it shows a code, paste it here and press Enter. This window closes by itself when you are connected.'
++      : '💬 This is the Director’s own window. You can simply use the chat instead — first time: press Enter here if Claude asks to trust the folder.';
++    const p = await createPty(cwd, account, prompt, login, resume);
+     if (p) this.show(p, true);
+   }
+ 
+diff --git a/client/src/ui/ptyapi.ts b/client/src/ui/ptyapi.ts
+index e829701..2993f17 100644
+--- a/client/src/ui/ptyapi.ts
++++ b/client/src/ui/ptyapi.ts
+@@ -28,8 +28,8 @@ export async function postPty<T = unknown>(url: string, body: unknown): Promise<
+ const SIZE = { cols: 120, rows: 32 };
+ 
+ /** Sessão nova do Claude Code na pasta (e conta) indicada. */
+-export function createPty(cwd: string, account?: string): Promise<PtyInfo | undefined> {
+-  return postPty<PtyInfo>('/api/pty', { cwd, account, ...SIZE });
++export function createPty(cwd: string, account?: string, prompt?: string, login?: boolean, resume?: string): Promise<PtyInfo | undefined> {
++  return postPty<PtyInfo>('/api/pty', { cwd, account, prompt, login, resume, ...SIZE });
+ }
+ 
+ /** Encerra a sessão noutro terminal e continua a mesma conversa aqui. */
+diff --git a/client/src/ui/sidebar.ts b/client/src/ui/sidebar.ts
+index 577615d..0339643 100644
+--- a/client/src/ui/sidebar.ts
++++ b/client/src/ui/sidebar.ts
+@@ -1,3 +1,4 @@
++import { videosPanel } from './ba';
+ // Barra lateral: busca, filtro por conta e a lista de salas -> agentes -> subagentes.
+ import type { AccountInfo, AgentInfo } from '../../../shared/types';
+ import { roomTheme } from '../art';
+@@ -133,6 +134,7 @@ export class Sidebar implements UiComponent {
+       'aside',
+       { class: 'ui-panel ui-sidebar', attrs: { 'aria-label': tr('Salas e agentes'), id: 'ui-sidebar' } },
+       h('div', { class: 'ui-side__head' }, h('div', { class: 'ui-side__title' }, h('h2', { text: tr('Escritório') }), close), search, this.filters),
++      videosPanel(ctx),
+       this.scroller,
+     );
+   }
+diff --git a/client/src/ui/styles.css b/client/src/ui/styles.css
+index 910c332..4831271 100644
+--- a/client/src/ui/styles.css
++++ b/client/src/ui/styles.css
+@@ -9428,3 +9428,313 @@ html.is-replay #world {
+ .ui-dept__item.is-off {
+   opacity: 0.6;
+ }
++
++/* Book Agency */
++.ba-newvideo{background:#ffd84d!important;color:#1b1b1b!important;font-weight:800;font-size:15px;padding:8px 18px!important;border-radius:10px;border:2px solid #1b1b1b!important;box-shadow:3px 3px 0 #1b1b1b;margin:0 10px;white-space:nowrap;cursor:pointer}
++.ba-newvideo:hover{transform:translate(-1px,-1px);box-shadow:4px 4px 0 #1b1b1b}
++.ba-newvideo:disabled{opacity:.6}
++
++/* Book Agency: simple UI — only what a creator needs */
++.ba-wordmark{display:block;font-family:inherit;font-weight:900;font-size:18px;line-height:1.1;margin-bottom:5px;letter-spacing:.02em;color:#fac665;white-space:nowrap}
++.ui-splash__name.ba-wordmark{font-size:40px}
++.ba-panels > :not(.ui-btn-feed){display:none!important}
++.ui-counter--rooms,.ui-counter--subagents,.ui-counter--shells{display:none!important}
++.ui-version{display:none!important}
++
++.ba-termhint{padding:6px 12px;font-size:12.5px;background:#ffd84d;color:#1b1b1b;font-weight:600}
++.ba-auth{margin-right:8px;font-weight:700;white-space:nowrap}
++.ba-auth.is-out{background:#e24a3b!important;color:#fff!important;border-color:#1b1b1b!important;animation:baPulse 1.6s infinite}
++@keyframes baPulse{50%{transform:scale(1.04)}}
++.ui-search,.ui-side__filters{display:none!important}
++.ba-videos{padding:4px 12px 0}
++.ba-videos__head{font-size:13px;letter-spacing:.08em;text-transform:uppercase;color:#fac665;margin:10px 0 8px}
++.ba-videos__empty{font-size:13px;opacity:.75;margin:0 0 6px}
++.ba-videos__list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px;max-height:45vh;overflow:auto}
++.ba-video{background:#ffffff0d;border:1px solid #ffffff1a;border-radius:10px;padding:10px}
++.ba-video__title{font-weight:700;font-size:14px;margin-bottom:4px}
++.ba-video__stage{font-size:12.5px;opacity:.9;margin-bottom:6px}
++.ba-video__stage.is-done{color:#5fd38d}.ba-video__stage.is-error{color:#ff8a7a}
++.ba-video__btns{display:flex;gap:6px;flex-wrap:wrap}.ba-video__btns .ui-btn{font-size:12px;padding:4px 8px}
++/* Book Agency: chat with the Director */
++.ba-chatbtn{margin-right:8px;font-weight:700;white-space:nowrap}
++.ba-chat{position:fixed;right:16px;bottom:16px;width:min(400px,calc(100vw - 32px));height:min(560px,calc(100vh - var(--top-h,56px) - 32px));z-index:60;display:flex;flex-direction:column;background:var(--ui-bg-solid,#1d1a2b);color:var(--ui-text,#fff);border:2px solid #1b1b1b;border-radius:14px;box-shadow:0 12px 40px #0008;overflow:hidden;font-family:system-ui,-apple-system,'Segoe UI',Roboto,'Helvetica Neue',sans-serif}
++.ba-chat button,.ba-chat textarea{font-family:inherit}
++.ba-chat[hidden]{display:none}
++.ba-chat__head{display:flex;align-items:center;gap:8px;padding:10px 12px;background:#fac665;color:#1b1b1b}
++.ba-chat__who{flex:1;display:flex;flex-direction:column;line-height:1.15}.ba-chat__who b{font-size:15px}
++.ba-chat__status{font-size:12px;opacity:.8}.ba-chat__status.is-working::before,.ba-chat__status.is-waiting::before,.ba-chat__status.is-idle::before{content:'● ';color:#1f9d55}.ba-chat__status.is-waiting::before{color:#e24a3b}
++.ba-chat__term,.ba-chat__x{background:#0000;border:1px solid #1b1b1b55;border-radius:8px;color:#1b1b1b;cursor:pointer;font:inherit;font-size:12px;padding:3px 8px}.ba-chat__x{font-size:18px;line-height:1;padding:0 8px}
++.ba-chat__need{border:0;background:#e24a3b;color:#fff;font:inherit;font-weight:700;padding:8px;cursor:pointer;animation:baPulse 1.6s infinite}
++.ba-chat__list{flex:1;overflow-y:auto;padding:12px;display:flex;flex-direction:column;gap:8px}
++.ba-msg{max-width:85%;padding:8px 12px;border-radius:14px;font-size:14px;line-height:1.45;word-wrap:break-word;white-space:pre-wrap}
++.ba-msg p{margin:0 0 6px}.ba-msg p:last-child{margin:0}.ba-msg ul,.ba-msg ol{margin:4px 0;padding-left:18px;white-space:normal}.ba-msg pre{white-space:pre-wrap;font-size:12px}
++.ba-msg--bot{align-self:flex-start;background:#ffffff14;border-bottom-left-radius:4px}
++.ba-msg--me{align-self:flex-end;background:#5b8def;color:#fff;border-bottom-right-radius:4px}
++.ba-note{align-self:center;font-size:12px;opacity:.85;background:#ffffff0d;border-radius:999px;padding:3px 10px;text-align:center}
++.ba-note--ok{color:#5fd38d;opacity:1}.ba-note--err{color:#ff8a7a;opacity:1}
++.ba-typing{margin:0 12px 6px;display:flex;gap:4px;align-self:flex-start;max-width:none}
++.ba-typing[hidden]{display:none}
++.ba-typing span{width:7px;height:7px;border-radius:50%;background:#fff9;animation:baDot 1.2s infinite}.ba-typing span:nth-child(2){animation-delay:.2s}.ba-typing span:nth-child(3){animation-delay:.4s}
++@keyframes baDot{30%{transform:translateY(-4px);opacity:1}0%,60%,100%{opacity:.4}}
++.ba-chat__compose{display:flex;gap:8px;padding:10px;border-top:1px solid #ffffff1a}
++.ba-chat__input{flex:1;resize:none;background:#ffffff10;color:inherit;border:1px solid #ffffff2a;border-radius:10px;padding:8px 10px;font:inherit;font-size:14px}
++.ba-chat__input:disabled{opacity:.6}
++.ba-chat__send{font-weight:700;align-self:stretch}
++.ba-card{align-self:stretch;background:#fff;color:#1b1b1b;border-radius:12px;padding:12px;display:flex;flex-direction:column;gap:8px;border:2px solid #fac665}
++.ba-card.is-done{opacity:.5}
++.ba-card__title{font-weight:800;font-size:14px}
++.ba-card__q{font-size:13.5px;font-weight:600}
++.ba-card__chips{display:flex;flex-wrap:wrap;gap:6px}
++.ba-chip{border:1.5px solid #1b1b1b33;background:#f4f1ea;border-radius:999px;padding:5px 11px;font:inherit;font-size:13px;cursor:pointer;color:#1b1b1b}
++.ba-chip:hover{border-color:#1b1b1b88}.ba-chip.is-on{background:#5b8def;color:#fff;border-color:#5b8def}
++.ba-card__other{border:1px solid #1b1b1b26;border-radius:8px;padding:5px 9px;font:inherit;font-size:13px}
++.ba-card__go{align-self:flex-start;font-weight:700;background:#fac665!important;color:#1b1b1b!important}
++.ba-card__go:disabled{opacity:.45}
++.ba-chat__term{display:none}
++.ba-chat__clip{background:#0000;border:1px solid #ffffff2a;border-radius:10px;color:inherit;font-size:18px;cursor:pointer;padding:0 10px}
++.ba-chat__clip:hover{background:#ffffff14}
++.ba-chat__drop{display:none;position:absolute;inset:0;background:#1d1a2bee;border:3px dashed #fac665;border-radius:14px;color:#fac665;font-size:20px;font-weight:800;align-items:center;justify-content:center;pointer-events:none}
++.ba-chat.is-drag .ba-chat__drop{display:flex}
++/* Book Agency: video folder */
++.ba-where{display:flex;align-items:center;gap:4px;font-size:12px;opacity:.85;margin:-2px 0 8px;min-width:0}
++.ba-where__path{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;direction:rtl;text-align:left}
++.ba-where__change{background:#0000;border:0;color:#fac665;cursor:pointer;font:inherit;font-weight:700;text-decoration:underline;padding:0 2px}
++.ba-folder{position:fixed;inset:0;z-index:80;background:#0009;display:flex;align-items:center;justify-content:center;padding:16px;font-family:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif}
++.ba-folder__card{background:#fff;color:#1b1b1b;border:3px solid #1b1b1b;border-radius:16px;box-shadow:0 16px 50px #000a;max-width:520px;width:100%;padding:24px;display:flex;flex-direction:column;gap:10px}
++.ba-folder__icon{font-size:40px;line-height:1}
++.ba-folder__card h2{margin:0;font-size:22px}.ba-folder__card p{margin:0;font-size:14px;opacity:.75}
++.ba-folder__path{background:#f4f1ea;border:1.5px solid #1b1b1b22;border-radius:10px;padding:10px 12px;font-family:ui-monospace,Consolas,monospace;font-size:14px;word-break:break-all}
++.ba-folder__typed{border:1.5px solid #1b1b1b44;border-radius:10px;padding:9px 12px;font:inherit;font-size:14px}
++.ba-folder__err{color:#c0392b;font-size:13px;font-weight:600}
++.ba-folder__btns{display:flex;flex-wrap:wrap;gap:8px;margin-top:4px}
++.ba-folder__btns .ui-btn{font-size:14px;padding:8px 14px}
++.ba-folder__ok{background:#fac665!important;color:#1b1b1b!important;font-weight:800}
++/* Book Agency: Projects window */
++.ba-projbtn,.ba-videos__all{white-space:nowrap}.ba-projbtn{margin-right:8px;font-weight:700}
++.ba-videos__head{display:flex;align-items:center;justify-content:space-between}
++.ba-videos__all{background:#0000;border:0;color:#fac665;font:inherit;font-size:11px;letter-spacing:0;text-transform:none;cursor:pointer;text-decoration:underline}
++.ba-proj{position:fixed;inset:0;z-index:70;background:#000a;display:flex;align-items:center;justify-content:center;padding:16px;font-family:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif}
++.ba-proj__card{background:#fbf8f1;color:#1b1b1b;border:3px solid #1b1b1b;border-radius:16px;box-shadow:0 20px 60px #000b;width:min(1180px,100%);height:min(780px,100%);display:flex;flex-direction:column;overflow:hidden}
++.ba-proj button,.ba-proj input,.ba-proj select{font-family:inherit}
++.ba-proj__head{display:flex;align-items:center;gap:10px;padding:14px 18px;background:#fac665;border-bottom:2px solid #1b1b1b}
++.ba-proj__head h2{margin:0;font-size:20px;margin-right:auto}
++.ba-proj__folder{max-width:360px;border:2px solid #1b1b1b;border-radius:10px;padding:7px 10px;background:#fff;font-size:13px;cursor:pointer}
++.ba-proj__x{background:#0000;border:0;font-size:28px;line-height:1;cursor:pointer;padding:0 4px;color:#1b1b1b}
++.ba-proj__tabs{display:flex;align-items:center;gap:6px;padding:10px 18px;border-bottom:1px solid #1b1b1b1f}
++.ba-proj__tab{border:2px solid #0000;background:#0000;border-radius:999px;padding:6px 14px;font-size:14px;font-weight:700;cursor:pointer;color:#1b1b1b99}
++.ba-proj__tab.is-on{border-color:#1b1b1b;color:#1b1b1b;background:#fff}
++.ba-proj__search{margin-left:auto;border:1.5px solid #1b1b1b33;border-radius:999px;padding:7px 14px;font-size:13px;width:220px}
++.ba-proj__split{flex:1;display:flex;min-height:0}
++.ba-proj__body{flex:1;overflow-y:auto;padding:16px 18px;min-height:0}
++.ba-proj__empty{display:flex;flex-direction:column;align-items:center;justify-content:center;opacity:.7}.ba-proj__empty p{margin:4px}
++.ba-proj__grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:14px}
++.ba-proj__item{text-align:left;background:#fff;border:2px solid #1b1b1b1a;border-radius:12px;padding:8px;cursor:pointer;display:flex;flex-direction:column;gap:4px;color:#1b1b1b}
++.ba-proj__item:hover{border-color:#1b1b1b66}.ba-proj__item.is-sel{border-color:#1b1b1b;box-shadow:0 0 0 3px #fac665}
++.ba-proj__pic{position:relative;aspect-ratio:16/9;border-radius:8px;overflow:hidden;background:#ddd}
++.ba-proj__pic img{width:100%;height:100%;object-fit:cover;display:block}
++.ba-proj__ph{width:100%;height:100%;display:flex;align-items:center;justify-content:center;text-align:center;padding:8px;font-weight:800;font-size:14px;background:#f4f1ea;color:#1b1b1b;box-sizing:border-box}
++.ba-proj__ph.is-book-page{background:#efe2c4;font-family:Georgia,serif}.ba-proj__ph.is-bold-kinetic{background:#111;color:#fac665}
++.ba-proj__badge{position:absolute;left:6px;bottom:6px;background:#1b1b1bd9;color:#fff;font-size:11px;font-weight:700;border-radius:999px;padding:2px 8px}
++.ba-proj__badge.is-done{background:#1f9d55}.ba-proj__badge.is-error{background:#c0392b}.ba-proj__badge.is-producing,.ba-proj__badge.is-writing,.ba-proj__badge.is-scripted{background:#d68910}
++.ba-proj__title{font-weight:800;font-size:14px;line-height:1.25;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
++.ba-proj__sub{font-size:12px;opacity:.65}
++.ba-proj__detail{width:340px;flex:none;border-left:1px solid #1b1b1b1f;padding:16px 18px;overflow-y:auto;display:flex;flex-direction:column;gap:10px;background:#fff}
++.ba-proj__big{width:100%;aspect-ratio:16/9;object-fit:cover;border-radius:10px;border:2px solid #1b1b1b}
++.ba-proj__detail h3{margin:0;font-size:18px}
++.ba-proj__yttitle{font-size:13px;opacity:.7}
++.ba-proj__state{font-weight:700;font-size:14px}.ba-proj__state.is-done{color:#1f9d55}.ba-proj__state.is-error{color:#c0392b}
++.ba-proj__err{font-size:12px;color:#c0392b;background:#fdecea;border-radius:8px;padding:6px 8px}
++.ba-proj__facts{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;margin:0;font-size:13px}.ba-proj__facts dt{opacity:.55}.ba-proj__facts dd{margin:0;font-weight:600}
++.ba-proj__btns{display:flex;flex-wrap:wrap;gap:6px}.ba-proj__btns .ui-btn{font-size:13px;padding:6px 10px}
++.ba-proj__yt{background:#e62117;color:#fff;border-radius:8px;padding:6px 10px;font-size:13px;font-weight:700;text-decoration:none}
++.ba-proj__next{background:#fac665!important;color:#1b1b1b!important;font-weight:800;text-align:left}
++.ba-proj__none{opacity:.6}
++.ba-book{background:#fff;border:2px solid #1b1b1b1a;border-radius:12px;padding:12px 14px;margin-bottom:14px}
++.ba-book__head{display:flex;align-items:baseline;gap:12px;margin-bottom:8px}.ba-book__head b{font-size:16px}.ba-book__head span{font-size:12px;opacity:.6}
++.ba-book__list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column}
++.ba-book__ch{display:grid;grid-template-columns:32px 1fr auto 64px auto;align-items:center;gap:10px;padding:7px 4px;border-top:1px solid #1b1b1b12;font-size:14px}
++.ba-book__n{width:26px;height:26px;border-radius:50%;background:#f4f1ea;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:12px}
++.ba-book__ch.is-done .ba-book__n{background:#1f9d55;color:#fff}
++.ba-book__t{font-weight:600}.ba-book__w{font-size:12px;opacity:.55}.ba-book__done{font-size:12px;color:#1f9d55;font-weight:700}
++.ba-book__ch .ui-btn{font-size:12px;padding:5px 10px}
++@media (max-width:760px){.ba-proj__split{flex-direction:column}.ba-proj__detail{width:auto;border-left:0;border-top:1px solid #1b1b1b1f;max-height:45%}.ba-proj__search{width:120px}}
++.ba-proj__folder{color:#1b1b1b}.ba-proj__folder option{color:#1b1b1b;background:#fff}
++.ba-proj .ui-btn{background:#fff;color:#1b1b1b;border:1.5px solid #1b1b1b33;border-radius:8px;box-shadow:none;font-weight:600;cursor:pointer}
++.ba-proj .ui-btn:hover:not(:disabled){border-color:#1b1b1b;background:#fff8e6}
++.ba-proj .ui-btn:disabled{opacity:.35;cursor:default}
++.ba-proj__head .ui-btn{border:2px solid #1b1b1b}
++.ba-proj .ba-newvideo{background:#fac665;border:2px solid #1b1b1b;font-weight:800}
++.ba-proj .ba-proj__next{border:2px solid #1b1b1b}
++.ba-proj__search{background:#fff;color:#1b1b1b}
++/* Book Agency: style picker with previews */
++.ba-styles{display:grid;grid-template-columns:1fr 1fr;gap:8px}
++.ba-chip.ba-style{display:flex;flex-direction:column;align-items:stretch;gap:3px;padding:6px;border-radius:12px;text-align:left;background:#fff;border:2px solid #1b1b1b1f}
++.ba-chip.ba-style img{width:100%;aspect-ratio:16/9;object-fit:cover;border-radius:8px;display:block;background:#eee}
++.ba-chip.ba-style.is-on{background:#eaf1ff;color:#1b1b1b;border-color:#5b8def;box-shadow:0 0 0 2px #5b8def}
++.ba-style__name{font-weight:800;font-size:13px}.ba-style__desc{font-size:11.5px;opacity:.7;line-height:1.3}
++.ba-style__cost{font-size:11px;font-weight:700;color:#1f9d55}.ba-style__cost.is-more{color:#d68910}
++.ba-proj__del{align-self:flex-start;background:#0000;border:0;color:#c0392b;font:inherit;font-size:13px;font-weight:700;cursor:pointer;padding:4px 0;margin-top:6px}
++.ba-proj__del:hover{text-decoration:underline}
++.ba-confirm{position:absolute;inset:0;background:#0008;display:flex;align-items:center;justify-content:center;padding:16px;z-index:2}
++.ba-proj{position:fixed}.ba-confirm__card{background:#fff;color:#1b1b1b;border:3px solid #1b1b1b;border-radius:16px;max-width:460px;padding:22px;display:flex;flex-direction:column;gap:8px;box-shadow:0 16px 40px #000a}
++.ba-confirm__icon{font-size:34px}.ba-confirm__card h3{margin:0;font-size:19px}.ba-confirm__card p{margin:0;font-size:14px}
++.ba-confirm__card ul{margin:0;padding-left:18px;font-size:13px;opacity:.85;display:flex;flex-direction:column;gap:4px}
++.ba-confirm__warn{color:#c0392b;font-weight:700;opacity:1}
++.ba-confirm__err{color:#c0392b;font-size:13px;font-weight:600}
++.ba-confirm__btns{display:flex;justify-content:flex-end;gap:8px;margin-top:8px}
++.ba-confirm__btns .ui-btn{font-size:14px;padding:8px 14px}
++.ba-proj .ba-confirm__yes{background:#c0392b;color:#fff;border-color:#c0392b;font-weight:800}
++.ba-proj .ba-confirm__yes:hover:not(:disabled){background:#a93226;color:#fff}
++.ba-chat{width:min(460px,calc(100vw - 32px))}
++.ba-chat__input.is-nudge{border-color:#fac665;box-shadow:0 0 0 3px #fac66588}
++.ba-confirm.is-fixed{position:fixed;z-index:90;font-family:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif}
++.ba-confirm.is-fixed .ui-btn{background:#fff;color:#1b1b1b;border:1.5px solid #1b1b1b55;border-radius:8px;box-shadow:none;font-weight:600}
++.ba-confirm.is-fixed .ba-confirm__yes{background:#c0392b;color:#fff;border-color:#c0392b;font-weight:800}
++.ba-confirm .ba-confirm__go{background:#fac665!important;color:#1b1b1b!important;border-color:#1b1b1b!important;font-weight:800}
++.ba-chat__proj{font-size:12px;font-weight:700;opacity:.9;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:300px}
++.ba-proj .ba-proj__cont{background:#5b8def;color:#fff;border:2px solid #1b1b1b;font-weight:800;font-size:14px;padding:8px 12px}.ba-proj .ba-proj__cont:hover:not(:disabled){background:#4a7bdc;color:#fff}
++/* Book Agency: progress */
++.ba-prog{padding:8px 12px 10px;background:#2a2540;border-bottom:1px solid #ffffff1a;display:flex;flex-direction:column;gap:6px}
++.ba-prog[hidden]{display:none}
++.ba-prog__steps{display:flex;flex-wrap:wrap;gap:4px}
++.ba-prog__step{font-size:11px;font-weight:700;padding:2px 7px;border-radius:999px;background:#ffffff12;color:#ffffff88}
++.ba-prog__step.is-done{background:#1f9d5533;color:#5fd38d}.ba-prog__step.is-now{background:#fac665;color:#1b1b1b}
++.ba-prog__bar{height:8px;border-radius:999px;background:#ffffff1a;overflow:hidden}
++.ba-prog__bar i{display:block;height:100%;background:linear-gradient(90deg,#fac665,#5fd38d);border-radius:999px;transition:width .6s}
++.ba-prog__bar.is-small{height:5px;margin:-2px 0 6px}
++.ba-proj .ba-prog__bar{background:#1b1b1b1a}
++.ba-prog__txt{font-size:12px;opacity:.85}
++.ba-yt{margin-right:8px;font-weight:700;white-space:nowrap}.ba-yt.is-out{background:#e62117!important;color:#fff!important;border-color:#1b1b1b!important}
++.ba-acct{position:fixed;z-index:85;background:#fff;color:#1b1b1b;border:2px solid #1b1b1b;border-radius:12px;box-shadow:0 12px 30px #0007;min-width:250px;padding:6px;font-family:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;display:flex;flex-direction:column}
++.ba-acct__who{display:flex;flex-direction:column;padding:8px 10px 10px;border-bottom:1px solid #1b1b1b1a;margin-bottom:4px}
++.ba-acct__who b{font-size:12px;opacity:.6;text-transform:uppercase;letter-spacing:.05em}.ba-acct__who span{font-size:14px;font-weight:700}
++.ba-acct__item{background:#0000;border:0;text-align:left;padding:9px 10px;border-radius:8px;font:inherit;font-size:14px;cursor:pointer;color:#1b1b1b}
++.ba-acct__item:hover{background:#f4f1ea}.ba-acct__item.is-danger{color:#c0392b}
++.ba-login__row{display:flex;gap:6px;margin-top:6px}.ba-login__code{flex:1;border:1.5px solid #1b1b1b44;border-radius:8px;padding:8px 10px;font:inherit;font-size:13px}
++.ba-login__msg{font-size:12px;color:#1f9d55;font-weight:700;min-height:14px}
++.ba-login .ba-login__code{background:#fff!important;color:#1b1b1b!important}
++/* Book Agency: in-office player + upload */
++.ba-proj__detail{width:400px}
++.ba-view{display:flex;flex-direction:column;gap:6px}
++.ba-view__tabs{display:flex;gap:4px}
++.ba-view__tab{border:1.5px solid #1b1b1b26;background:#fff;border-radius:999px;padding:4px 10px;font:inherit;font-size:12px;font-weight:700;cursor:pointer;color:#1b1b1b}
++.ba-view__tab.is-on{background:#1b1b1b;color:#fff;border-color:#1b1b1b}.ba-view__tab:disabled{opacity:.35;cursor:default}
++.ba-view__stage{background:#111;border-radius:10px;border:2px solid #1b1b1b;overflow:hidden;display:flex;align-items:center;justify-content:center;aspect-ratio:16/9}
++.ba-view__stage.is-short{aspect-ratio:auto;height:420px}
++.ba-view__stage video,.ba-view__stage img{width:100%;height:100%;object-fit:contain;display:block;background:#000}
++.ba-view__stage .ba-proj__ph{border-radius:0}
++.ba-pub{display:flex;align-items:center;gap:8px;background:#fff8e6;border:2px solid #fac665;border-radius:10px;padding:8px 10px;font-size:13px;font-weight:700}
++.ba-pub span{flex:1}.ba-pub__vis{border:1.5px solid #1b1b1b33;border-radius:8px;padding:5px;font:inherit;font-size:13px;background:#fff;color:#1b1b1b}
++.ba-proj .ba-pub__go{background:#e62117;color:#fff;border-color:#1b1b1b;font-weight:800}
++.ba-proj .ba-pub__go:hover:not(:disabled){background:#c81c13;color:#fff}
++.ba-pub.is-busy,.ba-pub.is-warn{display:block;font-weight:600}.ba-pub.is-warn{background:#fdecea;border-color:#e62117}
++/* Book Agency: getting started + usage estimate */
++.ba-start{margin:10px 12px 0;background:#fff;color:#1b1b1b;border:2px solid #fac665;border-radius:12px;padding:10px 12px;display:flex;flex-direction:column;gap:6px}
++.ba-start[hidden]{display:none}
++.ba-start__head{display:flex;align-items:center;gap:8px}.ba-start__head b{flex:1;font-size:14px}.ba-start__head span{font-size:12px;font-weight:700;opacity:.6}
++.ba-start__x{background:#0000;border:0;font-size:18px;cursor:pointer;color:#1b1b1b;line-height:1}
++.ba-start__step{display:flex;align-items:center;gap:10px;padding:6px 0;border-top:1px solid #1b1b1b12}
++.ba-start__n{width:24px;height:24px;flex:none;border-radius:50%;background:#f4f1ea;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:12px}
++.ba-start__step.is-done .ba-start__n{background:#1f9d55;color:#fff}.ba-start__step.is-done .ba-start__t b{text-decoration:line-through;opacity:.5}
++.ba-start__t{flex:1;display:flex;flex-direction:column;line-height:1.25}.ba-start__t b{font-size:13px}.ba-start__t span{font-size:11.5px;opacity:.65}
++.ba-start .ui-btn{background:#fac665;color:#1b1b1b;border:1.5px solid #1b1b1b;border-radius:8px;font-weight:800;font-size:12px;padding:5px 10px;box-shadow:none}
++.ba-use{font-size:12px;line-height:1.35;background:#eaf1ff;color:#1b1b1b;border-radius:8px;padding:6px 8px;margin:8px 12px 0}
++.ba-start .ba-use,.ba-card .ba-use{margin:4px 0 0}
++.ba-use.is-warn{background:#fdecea}.ba-use b{color:#c0392b}
++/* Book Agency: the chat slides down to its title bar instead of disappearing */
++.ba-chat{transition:transform .35s cubic-bezier(.2,.8,.2,1)}
++.ba-chat.is-min{transform:translateY(calc(100% - 64px))}
++.ba-chat.is-min .ba-chat__head{cursor:pointer}
++.ba-chat.is-min .ba-chat__head:hover{filter:brightness(1.05)}
++.ba-chat__x{font-size:16px!important}
++.ba-chat.is-min{transform:translateY(calc(100% - 60px))}
++.ba-chat.is-min.has-new .ba-chat__head{animation:baNew 1.2s ease-in-out infinite}
++.ba-chat.is-min.has-new .ba-chat__who b::after{content:' • new message';color:#c0392b;font-size:12px}
++@keyframes baNew{50%{background:#ffe08a}}
++/* Book Agency: "Set up your video" window */
++.ba-setup{position:fixed;inset:0;z-index:88;background:#000b;display:flex;align-items:center;justify-content:center;padding:16px;font-family:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif}
++.ba-setup button,.ba-setup input,.ba-setup select{font-family:inherit}
++.ba-setup__card{background:#fbf8f1;color:#1b1b1b;border:3px solid #1b1b1b;border-radius:18px;box-shadow:0 24px 70px #000c;width:min(920px,100%);max-height:100%;display:flex;flex-direction:column;overflow:hidden}
++.ba-setup__head{display:flex;align-items:center;gap:12px;padding:14px 20px;background:#fac665;border-bottom:2px solid #1b1b1b}
++.ba-setup__head h2{margin:0;font-size:21px}.ba-setup__head span{flex:1;font-size:13px;font-weight:700;opacity:.75;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
++.ba-setup__x{background:#0000;border:0;font-size:28px;line-height:1;cursor:pointer;color:#1b1b1b}
++.ba-setup__body{overflow-y:auto;padding:6px 20px 10px}
++.ba-setup__sec{padding:12px 0;border-bottom:1px solid #1b1b1b14}
++.ba-setup__sec h4{margin:0 0 8px;font-size:15px;display:flex;align-items:center;gap:8px}
++.ba-setup__sec h4 span{width:22px;height:22px;border-radius:50%;background:#1b1b1b;color:#fac665;display:inline-flex;align-items:center;justify-content:center;font-size:12px}
++.ba-setup__row{display:flex;gap:8px;margin-top:6px}.ba-setup__row .ba-setup__in:first-child{flex:2}.ba-setup__row .ba-setup__in:last-child{flex:1}
++.ba-setup__in{border:1.5px solid #1b1b1b33;border-radius:10px;padding:9px 12px;font-size:14px;background:#fff;color:#1b1b1b;width:100%;box-sizing:border-box}
++select.ba-setup__in{cursor:pointer}
++.ba-setup__styles{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}
++.ba-scard{display:flex;flex-direction:column;gap:3px;text-align:left;background:#fff;border:2px solid #1b1b1b1f;border-radius:12px;padding:7px;cursor:pointer;color:#1b1b1b}
++.ba-scard img{width:100%;aspect-ratio:16/9;object-fit:cover;border-radius:8px;background:#eee}
++.ba-scard b{font-size:14px}.ba-scard span{font-size:12px;opacity:.7;line-height:1.3}.ba-scard em{font-style:normal;font-size:11.5px;font-weight:700;color:#1f9d55}.ba-scard em.is-more{color:#d68910}
++.ba-scard.is-on,.ba-vcard.is-on{border-color:#5b8def;box-shadow:0 0 0 3px #5b8def55;background:#f2f6ff}
++.ba-pills{display:flex;flex-wrap:wrap;gap:8px}.ba-pills.is-small{margin-bottom:10px}
++.ba-pill{display:flex;flex-direction:column;align-items:flex-start;background:#fff;border:2px solid #1b1b1b1f;border-radius:12px;padding:8px 14px;cursor:pointer;color:#1b1b1b;font-size:14px}
++.ba-pills.is-small .ba-pill{padding:5px 12px;border-radius:999px;font-size:13px;font-weight:700}
++.ba-pill span{font-size:11.5px;opacity:.65}.ba-pill.is-on{border-color:#1b1b1b;background:#1b1b1b;color:#fff}.ba-pill.is-on span{opacity:.8}
++.ba-setup__voices{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:8px}
++.ba-vcard{display:flex;align-items:center;gap:10px;background:#fff;border:2px solid #1b1b1b1f;border-radius:12px;padding:8px 10px;cursor:pointer}
++.ba-vcard b{display:block;font-size:14px}.ba-vcard span{font-size:12px;opacity:.65}
++.ba-vplay{width:36px;height:36px;flex:none;border-radius:50%;border:0;background:#fac665;color:#1b1b1b;font-size:14px;font-weight:900;cursor:pointer}
++.ba-vplay:hover{filter:brightness(.95)}.ba-vplay.is-busy{animation:baPulse 1s infinite}
++.ba-setup__foot{padding:12px 20px 16px;border-top:2px solid #1b1b1b14;background:#fff;display:flex;flex-direction:column;gap:8px}
++.ba-setup__foot .ba-use{margin:0}
++.ba-setup__rights{display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer}.ba-setup__rights input{width:18px;height:18px}
++.ba-setup__err{color:#c0392b;font-size:13px;font-weight:700}
++.ba-setup__btns{display:flex;justify-content:flex-end;gap:8px}
++.ba-setup .ui-btn{background:#fff;color:#1b1b1b;border:1.5px solid #1b1b1b55;border-radius:10px;font-size:14px;padding:9px 16px;box-shadow:none}
++.ba-setup .ba-setup__go{background:#fac665;border:2px solid #1b1b1b;font-weight:900;font-size:15px}
++@media (max-width:760px){.ba-setup__styles{grid-template-columns:1fr 1fr}.ba-setup__row{flex-direction:column}}
++/* Book Agency: auto-reply messages with team members */
++.ba-dm__list{display:flex;flex-direction:column;gap:6px;max-height:220px;overflow-y:auto;margin-bottom:8px}
++.ba-dm__list[hidden]{display:none}
++.ba-dm__msg{align-self:flex-start;max-width:88%;background:#ffffff14;border-radius:12px;border-bottom-left-radius:4px;padding:7px 10px;font-size:13px;line-height:1.4}
++.ba-dm__msg.is-me{align-self:flex-end;background:#5b8def;color:#fff;border-radius:12px;border-bottom-right-radius:4px}
++.ba-dm__row{display:flex;gap:6px}.ba-dm__in{flex:1;background:#ffffff10;color:inherit;border:1px solid #ffffff2a;border-radius:8px;padding:7px 10px;font:inherit;font-size:13px}
++.ba-dm__note{font-size:11px;opacity:.6;margin-top:6px}
++/* Book Agency: team member chat windows (next to the Director's) */
++.ba-tchat{width:340px!important;height:min(460px,calc(100vh - 140px));transition:transform .35s cubic-bezier(.2,.8,.2,1),right .3s}
++.ba-tchat .ba-chat__head{background:#9cc3ff}
++.ba-tchat .ba-chat__input{min-height:38px}
++.ba-tchat__note{font-size:10.5px;opacity:.6;padding:0 10px 8px}
++.ba-msg.is-auto{opacity:.85;font-style:italic}
++.ba-dm__open{width:100%;font-weight:800;background:#9cc3ff!important;color:#1b1b1b!important}
++.ba-chat .ba-chat__head .ba-chat__x + .ba-chat__x{margin-left:-4px}
++.ba-names{margin-right:8px;white-space:nowrap;font-weight:700}.ba-names.is-off{opacity:.7}
++.ba-pub--box{display:flex;flex-direction:column;align-items:stretch;gap:8px}
++.ba-pub__modes{display:flex;flex-direction:column;gap:6px}.ba-pub__modes .ba-pill{width:100%;padding:6px 10px}
++.ba-pub__row{display:flex;align-items:center;gap:8px;font-size:13px}.ba-pub__row[hidden]{display:none}
++.ba-pub__when{flex:1;border:1.5px solid #1b1b1b33;border-radius:8px;padding:6px 8px;font:inherit;font-size:13px;background:#fff;color:#1b1b1b}
++.ba-pub__spam{font-size:12px;font-weight:600;color:#a04000;background:#fff1e0;border-radius:8px;padding:6px 8px}
++.ba-pub.is-busy{display:flex;align-items:center;gap:8px}.ba-pub.is-busy span{flex:1}
++.ba-names.is-off{opacity:.55;text-decoration:line-through}
++/* Book Agency: compact top bar */
++.ui-topbar__status .ui-pill,.ui-topbar__status{display:none!important}
++.ui-topbar .ui-counter,.ui-topbar [class*="counters"]{display:none!important}
++.ui-topbar .ui-btn{padding:6px 10px;font-size:13px}
++.ba-newvideo{padding:6px 14px!important}
++@media (max-width:1050px){.ui-topbar .ui-usage,.ui-topbar [class*="usage"]{display:none!important}}
++@media (max-width:860px){
++  .ba-wordmark,.ui-brand__text{display:none!important}
++  .ba-projbtn,.ba-names,.ba-auth,.ba-yt{font-size:0!important;padding:6px 9px!important}
++  .ba-projbtn::before{content:'📂';font-size:15px}.ba-names::before{content:'🏷';font-size:15px}
++  .ba-auth::before{content:'👤';font-size:15px}.ba-yt::before{content:'▶';font-size:14px}
++  .ba-auth.is-out::before{content:'🔑'}
++}
++@media (max-width:640px){.ui-topbar__right .ui-btn:not(.ba-projbtn){display:none}.ba-newvideo{font-size:0!important}.ba-newvideo::before{content:'▶ New';font-size:13px}}
++
++/* ── OceanFinder ─────────────────────────────────────────────────────────── */
++.ba-setup__hint{margin:6px 0 0;font-size:12px;color:#1b1b1b99}
++.of-score{position:absolute;inset:0;display:flex;align-items:baseline;justify-content:center;gap:2px;padding-top:14%;background:linear-gradient(160deg,#dfe7ee,#c3d0db);color:#1b1b1b}
++.of-score b{font-size:44px;line-height:1;font-weight:800}
++.of-score span{font-size:14px;font-weight:700;opacity:.7}
++.of-score.is-blue{background:linear-gradient(160deg,#bfe3ff,#5fb0f0);color:#06324f}
++.of-score.is-amber{background:linear-gradient(160deg,#ffe9b0,#f5b942);color:#4d3200}
++.of-score.is-red{background:linear-gradient(160deg,#ffd0c8,#ee6d5a);color:#4d0f07}
++.of-score-txt.is-blue{color:#0f6fb5}.of-score-txt.is-amber{color:#b86f00}.of-score-txt.is-red{color:#c0392b}
++.of-report{width:100%;height:46vh;min-height:300px;border:1.5px solid #1b1b1b22;border-radius:10px;background:#fff}
++.ba-proj__detail.of-detail{width:min(62%,760px);min-width:0}
++.of-detail .of-report{flex:1;height:auto;min-height:340px}
++@media (max-width:760px){.ba-proj__detail.of-detail{width:auto;max-height:70%}}
+diff --git a/client/src/ui/topbar.ts b/client/src/ui/topbar.ts
+index 2be88d8..4d8a1b3 100644
+--- a/client/src/ui/topbar.ts
++++ b/client/src/ui/topbar.ts
+@@ -1,3 +1,7 @@
++import { authChip, newResearch } from './ba';
++import { DirectorChat } from './ba-chat';
++import { ProjectsWindow } from './ba-projects';
++import { startNotifications } from './ba-notify';
+ // Barra superior: marca, conexão, contadores, uso por conta e botões de controle.
+ import { access } from '../net/access';
+ import { DepartmentsPanel } from './departments';
+@@ -142,7 +146,7 @@ export class TopBar implements UiComponent {
+     );
+     const panelGroup = h(
+       'div',
+-      { class: 'ui-btn-group', role: 'group', attrs: { 'aria-label': tr('Painéis') } },
++      { class: 'ui-btn-group ba-panels', role: 'group', attrs: { 'aria-label': tr('Painéis') } },
+       this.deptBtn,
+       this.staffBtn,
+       this.wfBtn,
+@@ -169,6 +173,13 @@ export class TopBar implements UiComponent {
+         ),
+       ),
+       counterWrap,
++      // OceanFinder: one big button that opens the "New research" window (the Director then runs /oceanfinder).
++      h('button', { class: 'ui-btn ba-newvideo', type: 'button', text: '🔍 New research', title: 'Research a new KDP niche with your AI team',
++        on: { click: () => void newResearch(ctx) } }),
++      new ProjectsWindow(ctx).button,
++      namesToggle(ctx),
++      chatButton(ctx),
++      authChip(ctx),
+       this.usage.el,
+       h('div', { class: 'ui-topbar__right' }, viewGroup, panelGroup),
+     );
+@@ -281,3 +292,20 @@ export class TopBar implements UiComponent {
+     if (first) this.ctx.select({ type: 'agent', id: first.id }, { focus: true });
+   }
+ }
++
++/** OceanFinder: the friendly chat with the Director (panel lives on <body>). */
++function chatButton(ctx: UiContext): HTMLElement {
++  const chat = new DirectorChat(ctx);
++  document.body.append(chat.el);
++  startNotifications((t) => ctx.announce(t));
++  // no top-bar button: the chat lives at the bottom-right (minimized = just its title bar)
++  return h('span', { hidden: true });
++}
++
++/** OceanFinder: show / hide the name tags under the characters (one click). */
++function namesToggle(ctx: UiContext): HTMLElement {
++  const b = h('button', { class: 'ui-btn ba-names', type: 'button', on: { click: () => { ctx.updatePrefs({ showNames: !ctx.prefs.showNames }); paint(); } } }) as HTMLButtonElement;
++  const paint = () => { b.textContent = '🏷 Names'; b.title = ctx.prefs.showNames ? 'Hide the names under the characters' : 'Show the names under the characters'; b.classList.toggle('is-off', !ctx.prefs.showNames); };
++  paint(); setInterval(paint, 2000);
++  return b;
++}
+diff --git a/client/src/ui/widgets.ts b/client/src/ui/widgets.ts
+index 97e19e8..eb56aaf 100644
+--- a/client/src/ui/widgets.ts
++++ b/client/src/ui/widgets.ts
+@@ -2,7 +2,7 @@
+ // de progresso.
+ import type { AccountInfo, Activity, AgentInfo, AgentStatus, Provider } from '../../../shared/types';
+ import { h, setAttr, setHidden, setStyleVar, setText, setTitle, setVariant } from './dom';
+-import { WORDMARK } from './icons';
++
+ import { shellDoneKind, shellLine, shellStage, statusLabel, type ShellWait } from './model';
+ import { accountChipLabel, accountProvider, fallbackShort, showsProviderTag } from './provider';
+ import { tr } from '../../../shared/i18n';
+@@ -131,8 +131,7 @@ export function updateShellActivityLine(el: HTMLElement, wait: ShellWait, now: n
+ 
+ /** Nome do produto como logotipo em pixels (o texto fica para leitores de tela). */
+ export function wordmark(cls = 'ui-brand__name'): HTMLElement {
+-  const el = h('span', { class: cls });
+-  el.innerHTML = WORDMARK;
+-  el.append(h('span', { class: 'ui-sr', text: 'KoJi' }));
++  // Book Agency brand (office engine: KoJi, MIT)
++  const el = h('span', { class: cls + ' ba-wordmark', text: 'OceanFinder' });
+   return el;
+ }
+diff --git a/client/src/world/api.ts b/client/src/world/api.ts
+index 5de362f..d69b29b 100644
+--- a/client/src/world/api.ts
++++ b/client/src/world/api.ts
+@@ -29,12 +29,9 @@ export type OfficeTheme = 'auto' | SeasonalTheme;
+  * Tema desenhado numa data (hora local). No automático: Halloween de 1º a 31 de outubro, Natal de 1º de novembro a
+  * 26 de dezembro e, no resto do ano, o escritório original.
+  */
+-export function seasonalThemeFor(theme: OfficeTheme | undefined, date: Date): SeasonalTheme {
+-  if (theme && theme !== 'auto') return theme;
+-  const month = date.getMonth();
+-  if (month === 9) return 'halloween';
+-  if (month === 10 || (month === 11 && date.getDate() <= 26)) return 'christmas';
+-  return 'none';
++export function seasonalThemeFor(theme: OfficeTheme | undefined, _date: Date): SeasonalTheme {
++  // Book Agency: the office is dressed for Christmas by default ("auto" too); other looks are picked in Settings
++  return theme && theme !== 'auto' ? theme : 'christmas';
+ }
+ 
+ /** Ciclo dia/noite: segue a hora local, ou fixa o dia ou a noite. */
+@@ -149,5 +146,5 @@ export const DEFAULT_WORLD_OPTIONS: WorldOptions = {
+   liveliness: 'normal',
+   followSelected: false,
+   dayNight: true,
+-  theme: 'auto',
++  theme: 'christmas',
+ };
+diff --git a/server/http/app.ts b/server/http/app.ts
+index f369bec..4f9a71f 100644
+--- a/server/http/app.ts
++++ b/server/http/app.ts
+@@ -1,4 +1,5 @@
+ // Rotas da API (/api/*). Respostas JSON; rotas desconhecidas -> 404 JSON.
++import { handleBookAgency } from './bookagency';
+ import type { IncomingMessage, ServerResponse } from 'node:http';
+ import { NAME_MAX, parseAppearanceParts, parseCharacterName, parseSeed } from '../../shared/appearance';
+ import type { AccessInfo, AgentInfo, ModSummary, OfficeSnapshot, SourceInfo, UpdateStatus, StrayCleanup, StraySession } from '../../shared/types';
+@@ -500,6 +501,12 @@ export function createApiHandler(deps: ApiDeps): (req: IncomingMessage, res: Ser
+       }
+       return true;
+     }
++    if (path.startsWith('/api/ba/')) {
++      // Book Agency: only from this computer (same rule as the terminal).
++      if (isRemote(req)) sendJson(res, 403, { error: 'local only' });
++      else void handleBookAgency(req, res, path).catch((err: Error) => sendJson(res, 500, { error: err.message }));
++      return true;
++    }
+     if (path.startsWith('/api/sessions/')) {
+       handleSessionsRoute(req, res, path, {
+         history: deps.terminal ? deps.sessions : undefined,
+diff --git a/server/http/bookagency.ts b/server/http/bookagency.ts
+new file mode 100644
+index 0000000..01d38e3
+--- /dev/null
++++ b/server/http/bookagency.ts
+@@ -0,0 +1,306 @@
++// OceanFinder routes (local only):
++//   GET  /api/ba/projects            the customer's niche researches, with their stage and score
++//   GET  /api/ba/history             a past conversation with the Director
++//   GET  /api/ba/report?slug=        the niche report itself (shown inside the office)
++//   POST /api/ba/open {slug, what}   open the report / a CSV / the folder with the OS default app
++//   POST /api/ba/start {...}         "New research" window: makes the project, the Director starts with PROJECT:
++//   POST /api/ba/ask {name,message}  a short chat with one team member (Haiku, no tools)
++//   GET  /api/ba/auth                is Claude Code signed in? {loggedIn, email}
++//   GET  /api/ba/studio              the reports folder {path, chosen}
++//   POST /api/ba/studio/pick         native "choose folder" dialog -> {path} | {cancelled} | {unsupported}
++//   POST /api/ba/studio {path}       use that folder -> {path}
++//   POST /api/ba/delete {slug}       delete a project (moved to <studio>/.projects/_deleted)
++import type { IncomingMessage, ServerResponse } from 'node:http';
++import { execFile, spawn } from 'node:child_process';
++import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
++import { join } from 'node:path';
++import { homedir } from 'node:os';
++import { readJson, sendJson } from './app';
++import { createTerminalParser } from '../sources/terminal';
++
++const STUDIO = () => process.env.OCEANFINDER_STUDIO ?? '';
++/** Working files of every project (hidden): <studio>/.projects/<slug>. Older projects lived right in <studio>/<slug>. */
++const WORK = () => join(STUDIO(), '.projects');
++const projDir = (slug: string) => (existsSync(join(WORK(), slug, 'project.json')) ? join(WORK(), slug) : join(STUDIO(), slug));
++/** The clean folder the customer sees (Niche report.html, Books.csv, Keywords.csv…), if made yet. */
++const finalDir = (p: string): string | undefined => { const f = readJ(join(p, 'project.json'))?.folder; const d = typeof f === 'string' && f && !/[\\/]/.test(f) ? join(STUDIO(), f) : ''; return d && existsSync(d) ? d : undefined; };
++/** Every project folder: new layout first, then old ones. */
++function projectDirs(): Array<[string, string]> {
++  const out: Array<[string, string]> = [];
++  for (const base of [WORK(), STUDIO()]) {
++    let names: string[] = []; try { names = readdirSync(base); } catch { continue; }
++    for (const slug of names) { if (slug.startsWith('.') || slug.startsWith('_')) continue; if (existsSync(join(base, slug, 'project.json')) && !out.some(([s]) => s === slug)) out.push([slug, join(base, slug)]); }
++  }
++  return out;
++}
++const readJ = (f: string): Record<string, unknown> | undefined => { try { return JSON.parse(readFileSync(f, 'utf8')); } catch { return undefined; } };
++
++// Which Claude conversation made which project: the session whose transcript wrote <studio>/<slug>/project.json.
++// (Claude Code keeps transcripts in ~/.claude/projects/<studio path with non-alphanumerics as '-'>/<session>.jsonl.)
++const scanCache = new Map<string, { mtime: number; slugs: string[] }>();
++function sessionsByProject(): Map<string, { session: string; at: number }> {
++  const out = new Map<string, { session: string; at: number }>();
++  const dir = join(homedir(), '.claude', 'projects', STUDIO().replace(/[^a-zA-Z0-9]/g, '-'));
++  let files: string[] = []; try { files = readdirSync(dir).filter((f) => f.endsWith('.jsonl')); } catch { return out; }
++  for (const f of files) {
++    const full = join(dir, f); let mtime = 0; try { mtime = statSync(full).mtimeMs; } catch { continue; }
++    let hit = scanCache.get(full);
++    if (!hit || hit.mtime !== mtime) {
++      let text = ''; try { text = readFileSync(full, 'utf8'); } catch { continue; }
++      const slugs = [...new Set([...text.matchAll(/(?<=[\\/"])([a-z0-9][a-z0-9-]*)(?:\\\\|\\|\/)+project\.json/g)].map((m) => m[1]))];
++      hit = { mtime, slugs }; scanCache.set(full, hit);
++    }
++    for (const slug of hit.slugs) { const prev = out.get(slug); if (!prev || prev.at < mtime) out.set(slug, { session: f.slice(0, -6), at: mtime }); }
++  }
++  return out;
++}
++
++/** A past conversation with the Director (to show it again after the office or the session was closed). */
++function history(want: string) {
++  const dir = join(homedir(), '.claude', 'projects', STUDIO().replace(/[^a-zA-Z0-9]/g, '-'));
++  let files: Array<{ f: string; m: number }> = [];
++  try { files = readdirSync(dir).filter((f) => f.endsWith('.jsonl')).map((f) => ({ f, m: statSync(join(dir, f)).mtimeMs })); } catch { return undefined; }
++  const pick = want === 'latest' ? files.sort((a, b) => b.m - a.m)[0] : files.find((x) => x.f === `${want}.jsonl`);
++  if (!pick) return undefined;
++  const parser = createTerminalParser(); const entries = [];
++  for (const line of readFileSync(join(dir, pick.f), 'utf8').split('\n')) if (line.trim()) entries.push(...parser.push(line));
++  const session = pick.f.slice(0, -6);
++  const slug = [...sessionsByProject()].find(([, v]) => v.session === session)?.[0];
++  const title = slug ? String(readJ(join(projDir(slug), 'project.json'))?.title ?? slug) : undefined;
++  return { session, title, at: pick.m, entries: entries.filter((e) => e.kind === 'user' || e.kind === 'assistant' || e.kind === 'tool').slice(-300) };
++}
++
++
++/** Where a research stands: step by step, with a rough percentage (progress bars in the chat and My niches). */
++function progressOf(p: string, proj: Record<string, unknown>) {
++  const has = (f: string) => existsSync(join(p, f));
++  const extras = Array.isArray(proj.extras) ? (proj.extras as string[]) : [];
++  const steps = [
++    { id: 'brief', label: 'Brief', done: true },
++    { id: 'scan', label: 'Amazon', done: has('books.json') },
++    { id: 'keywords', label: 'Keywords', done: has('keywords.json') },
++    { id: 'season', label: 'Season', done: has('season.json') },
++    ...(extras.includes('platforms') ? [{ id: 'platforms', label: 'Platforms', done: has('platforms.md') }] : []),
++    { id: 'analysis', label: 'Analysis', done: has('verdict.md') },
++    ...(extras.includes('reviews') ? [{ id: 'reviews', label: 'Reviews', done: has('review-audit.md') }] : []),
++    ...(extras.includes('ideas') ? [{ id: 'ideas', label: 'Titles', done: has('ideas.md') }] : []),
++    ...(extras.includes('trademark') ? [{ id: 'trademark', label: 'Trademark', done: has('trademark.md') }] : []),
++    { id: 'report', label: 'Report', done: has('report.html') },
++  ];
++  // the report is the last step: once it exists the research is finished, whatever was skipped on the way
++  if (has('report.html')) for (const st of steps) st.done = true;
++  const doneN = steps.filter((x) => x.done).length;
++  const cur = steps.find((x) => !x.done);
++  const NOW: Record<string, string> = { scan: 'Scanning Amazon', keywords: 'Finding keywords', season: 'Checking the season', platforms: 'Checking other platforms', analysis: 'Analysing the niche', reviews: 'Reading reviews', ideas: 'Writing title ideas', trademark: 'Checking trademarks', report: 'Building the report' };
++  return { pct: Math.round((doneN / steps.length) * 100), now: cur ? NOW[cur.id] ?? cur.label : 'Finished', step: cur ? steps.indexOf(cur) + 1 : steps.length, of: steps.length, steps };
++}
++
++/** The "New research" window: the office prepares the project itself (no Claude usage), then the Director starts with `PROJECT: <dir>`. */
++function startProject(b: Record<string, unknown>): { slug?: string; title?: string; dir?: string; error?: string } {
++  const str = (k: string, max = 200) => (typeof b[k] === 'string' ? (b[k] as string).trim().slice(0, max) : '');
++  const keyword = str('keyword', 120).replace(/\s+/g, ' ');
++  if (keyword.length < 3) return { error: 'Type a niche keyword first (a few words, like a reader would search on Amazon).' };
++  const market = ['us', 'uk', 'de', 'fr', 'it', 'es', 'ca', 'au', 'jp', 'nl'].includes(str('market')) ? str('market') : 'us';
++  const format = str('format') === 'kindle' ? 'kindle' : 'books';
++  const pages = [1, 2, 4].includes(Number(b.pages)) ? Number(b.pages) : 2;
++  const bookType = ['lowcontent', 'kids', 'nonfiction', 'fiction', 'romance', 'fantasy'].includes(str('bookType')) ? str('bookType') : 'nonfiction';
++  const extras = Array.isArray(b.extras) ? (b.extras as unknown[]).map(String).filter((x) => ['platforms', 'ideas', 'trademark', 'reviews'].includes(x)) : [];
++  const language = str('language', 30) || 'English';
++  const title = `${keyword.replace(/\b\w/g, (c) => c.toUpperCase())} (${market.toUpperCase()})`;
++  const base = `${keyword}-${market}`.toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60) || 'niche';
++  let slug = base; for (let i = 2; existsSync(join(WORK(), slug)); i++) slug = `${base}-${i}`;
++  const dir = join(WORK(), slug); mkdirSync(dir, { recursive: true });
++  writeFileSync(join(dir, 'project.json'), JSON.stringify({ title, keyword, market, format, pages, language, extras, filters: {}, bookType }, null, 2));
++  return { slug, title, dir };
++}
++
++// Chatting with a team member: one short answer from Claude (Haiku, no tools), kept to that member's job.
++// Runs in its own folder so it never mixes with the Director's conversations or the projects.
++const MEMBERS: Record<string, string> = {
++  'Market Scout': 'You scan the Amazon search results of a niche: titles, prices, formats, reviews, BSR, publication dates.',
++  'Keyword Researcher': 'You find the real long-tail keywords readers type on Amazon (autocomplete) and pick the 7 KDP backend keywords.',
++  'Trend Scout': 'You check a topic on other platforms (Etsy, Pinterest, Google Trends, Goodreads, other book stores) to see if the demand is broad and growing.',
++  'Season Checker': 'You read the 5-year Google Trends curve: is the niche seasonal (Valentine, Christmas, back to school) or all-year, and when to publish.',
++  'Review Auditor': 'You read competitor reviews: what readers love, hate and wish existed, to design a better book.',
++  'Data Analyst': 'You turn BSR into sales and revenue estimates, score the niche 0-100 and work out KDP royalties.',
++  'Title Strategist': 'You write original titles, subtitles and positioning ideas built from what already sells in the niche.',
++  'Trademark Checker': 'You screen keywords and titles for trademark and copyright risk (a first screen, not legal advice).',
++  'Report Writer': 'You build the one-page niche report the customer opens at the end.',
++};
++
++async function askMember(b: Record<string, unknown>): Promise<{ text?: string; error?: string }> {
++  const name = typeof b.name === 'string' ? b.name : '';
++  const job = MEMBERS[name]; if (!job) return { error: 'unknown team member' };
++  const msg = typeof b.message === 'string' ? b.message.trim().slice(0, 600) : ''; if (!msg) return { error: 'empty' };
++  const hist = Array.isArray(b.history) ? (b.history as Array<{ me?: boolean; text?: string }>).slice(-8).map((m) => `${m.me ? 'Customer' : name}: ${String(m.text ?? '').slice(0, 400)}`).join('\n') : '';
++  const proj = projects()[0];
++  const prompt = [
++    `You are ${name}, a member of OceanFinder, a small AI research agency that finds low-competition KDP book niches on Amazon for the customer.`,
++    job,
++    'You are chatting with the customer (the studio owner) in the office. Rules:',
++    '- Answer in 1 to 3 short sentences, warm and natural, in the language the customer writes in.',
++    '- Stay on your specialty. Light small talk is fine, but keep it brief and bring it back to your job.',
++    '- If the question is outside your job or you do not know, say you are not sure and suggest asking the Director (the chat at the bottom right).',
++    '- You cannot run a research from this chat: for a new niche or any change, tell them to ask the Director, who gives you the job.',
++    '- Never invent numbers (sales, BSR, search volume): say it needs a research.',
++    proj ? `Latest research: "${proj.title}" (${proj.stage}${proj.score != null ? `, score ${proj.score}/100` : ''}).` : '',
++    hist ? `Conversation so far:\n${hist}` : '',
++    `Customer: ${msg}`,
++    `${name}:`,
++  ].filter(Boolean).join('\n');
++  const dir = join(homedir(), '.oceanfinder', 'team-chat'); mkdirSync(dir, { recursive: true });
++  const bin = process.env.HABBLAUD_CLAUDE_BIN || 'claude';
++  return new Promise((resolve) => {
++    let out = '', err = '';
++    const child = spawn(bin, ['-p', '--model', 'haiku', '--output-format', 'text', '--max-turns', '1',
++      '--disallowedTools', 'Bash,Edit,Write,Read,Glob,Grep,WebFetch,WebSearch,Task,Agent,NotebookEdit,TodoWrite'],
++    { cwd: dir, windowsHide: true, shell: process.platform === 'win32' && /\.(cmd|bat)$/i.test(bin), env: { ...process.env, HABBLAUD_PORT: '' } });
++    const t = setTimeout(() => { child.kill(); resolve({ error: 'took too long' }); }, 60000);
++    child.stdout.on('data', (c: Buffer) => (out += c));
++    child.stderr.on('data', (c: Buffer) => (err += c));
++    child.on('error', () => { clearTimeout(t); resolve({ error: 'Claude is not available' }); });
++    child.on('close', (code) => { clearTimeout(t); const text = out.trim(); resolve(code === 0 && text ? { text: text.slice(0, 900) } : { error: (err.trim() || 'no answer').slice(0, 200) }); });
++    child.stdin.end(prompt);
++  });
++}
++
++function projects() {
++  const sessions = sessionsByProject();
++  if (!STUDIO() || !existsSync(STUDIO())) return [];
++  const out = [];
++  for (const [slug, p] of projectDirs()) {
++    const proj = readJ(join(p, 'project.json')); if (!proj) continue;
++    const has = (f: string) => existsSync(join(p, f));
++    const sum = (readJ(join(p, 'analysis.json'))?.summary ?? {}) as { nicheScore?: number; verdict?: string; medianBsr?: number; medianReviews?: number; books?: number };
++    const season = readJ(join(p, 'season.json')) as { seasonal?: boolean; peakMonths?: string[]; trendLabel?: string; noData?: boolean } | undefined;
++    const stage = has('report.html') ? 'done' : has('verdict.md') ? 'ideas' : has('books.json') ? 'analysing' : 'researching';
++    let mtime = 0; try { mtime = statSync(join(p, 'project.json')).mtimeMs; } catch { /* */ }
++    let created = mtime; try { created = statSync(join(p, 'project.json')).birthtimeMs || mtime; } catch { /* */ }
++    out.push({ slug, title: String(proj.title ?? slug), keyword: String(proj.keyword ?? ''), market: String(proj.market ?? 'us'), format: String(proj.format ?? 'books'),
++      stage, report: has('report.html'), score: sum.nicheScore, verdict: sum.verdict, medianBsr: sum.medianBsr, medianReviews: sum.medianReviews, books: sum.books,
++      season: season && !season.noData && season.peakMonths ? (season.seasonal ? `Seasonal, peaks ${season.peakMonths.join(', ')}` : 'All year') + (season.trendLabel ? ` · ${season.trendLabel}` : '') : undefined,
++      mtime, created, session: sessions.get(slug)?.session, progress: progressOf(p, proj) });
++  }
++  return out.sort((a, b) => b.mtime - a.mtime).slice(0, 200);
++}
++
++function openPath(p: string) {
++  const c: [string, string[]] = process.platform === 'win32' ? ['cmd', ['/c', 'start', '""', p]] : process.platform === 'darwin' ? ['open', [p]] : ['xdg-open', [p]];
++  try { spawn(c[0], c[1], { detached: true, stdio: 'ignore', windowsVerbatimArguments: process.platform === 'win32' }).unref(); } catch { /* */ }
++}
++
++let authCache: { at: number; v: { loggedIn: boolean; email?: string } } | undefined;
++function auth(): Promise<{ loggedIn: boolean; email?: string }> {
++  if (authCache && Date.now() - authCache.at < 8000) return Promise.resolve(authCache.v);
++  const bin = process.env.HABBLAUD_CLAUDE_BIN || 'claude';
++  return new Promise((resolve) => {
++    execFile(bin, ['auth', 'status', '--json'], { timeout: 15000, windowsHide: true, shell: process.platform === 'win32' && /\.(cmd|bat)$/i.test(bin) }, (err, out) => {
++      let v = { loggedIn: false } as { loggedIn: boolean; email?: string };
++      try { const j = JSON.parse(String(out)); v = { loggedIn: !!j.loggedIn, email: j.email ?? j.account?.email ?? j.emailAddress }; } catch { if (err) v = { loggedIn: false }; }
++      authCache = { at: Date.now(), v }; resolve(v);
++    });
++  });
++}
++
++const studioJs = () => join(process.env.OCEANFINDER_APP ?? '', 'bin', 'studio.js');
++let chosen: boolean | undefined;
++function studioInfo() {
++  if (chosen === undefined) { try { chosen = !!JSON.parse(readFileSync(join(homedir(), '.oceanfinder', 'config.json'), 'utf8')).studioChosen; } catch { chosen = false; } }
++  let studios: string[] = [];
++  try { studios = JSON.parse(readFileSync(join(homedir(), '.oceanfinder', 'config.json'), 'utf8')).studios ?? []; } catch { /* */ }
++  return { path: STUDIO(), chosen, studios: [...new Set([STUDIO(), ...studios])].filter((x) => x && existsSync(x)) };
++}
++
++/** Opens the operating system's own folder picker on this computer. */
++function pickFolder(start: string): Promise<{ path?: string; cancelled?: boolean; unsupported?: boolean }> {
++  const title = 'Choose where OceanFinder saves your niche reports';
++  let cmd: string, args: string[];
++  if (process.platform === 'win32') {
++    const ps = `Add-Type -AssemblyName System.Windows.Forms; [Console]::OutputEncoding=[Text.Encoding]::UTF8; $f=New-Object System.Windows.Forms.FolderBrowserDialog; $f.Description='${title}'; $f.ShowNewFolderButton=$true; $f.SelectedPath=$env:BA_START; $t=New-Object System.Windows.Forms.Form -Property @{TopMost=$true}; if($f.ShowDialog($t) -eq 'OK'){ $f.SelectedPath }`;
++    cmd = 'powershell.exe'; args = ['-NoProfile', '-STA', '-Command', ps];
++  } else if (process.platform === 'darwin') {
++    cmd = 'osascript'; args = ['-e', `POSIX path of (choose folder with prompt "${title}" default location (POSIX file (system attribute "BA_START")))`];
++  } else { cmd = 'zenity'; args = ['--file-selection', '--directory', `--title=${title}`, `--filename=${start}/`]; }
++  return new Promise((resolve) => {
++    execFile(cmd, args, { timeout: 600000, windowsHide: false, env: { ...process.env, BA_START: existsSync(start) ? start : homedir() } }, (err, out) => {
++      const p = String(out ?? '').trim().replace(/\/$/, '');
++      if (p) return resolve({ path: p });
++      if (err && (err as NodeJS.ErrnoException).code === 'ENOENT') return resolve({ unsupported: true });
++      resolve({ cancelled: true });
++    });
++  });
++}
++
++function useFolder(folder: string): Promise<{ path?: string; error?: string }> {
++  return new Promise((resolve) => {
++    execFile(process.execPath, [studioJs(), folder], { timeout: 30000, windowsHide: true }, (err, out, errOut) => {
++      if (err) return resolve({ error: (String(errOut).match(/studio: ERROR (.*)/)?.[1] ?? err.message).replace(/^E[A-Z]+: /, '') });
++      const p = String(out).trim().split(/\r?\n/).pop() ?? '';
++      process.env.OCEANFINDER_STUDIO = p; chosen = true; // new sessions, the room filter and "My videos" follow at once
++      resolve({ path: p });
++    });
++  });
++}
++
++const SLUG = /^[^/\\.][^/\\]*$/;
++export async function handleBookAgency(req: IncomingMessage, res: ServerResponse, path: string): Promise<void> {
++  if (path === '/api/ba/projects' && req.method === 'GET') return sendJson(res, 200, { studio: STUDIO(), projects: projects() });
++  if (path === '/api/ba/history' && req.method === 'GET') {
++    const want = new URL(req.url ?? '', 'http://x').searchParams.get('session') ?? 'latest';
++    if (want !== 'latest' && !/^[0-9a-f-]{36}$/i.test(want)) return sendJson(res, 400, { error: 'bad session' });
++    return sendJson(res, 200, history(want) ?? { entries: [] });
++  }
++  if (path === '/api/ba/report' && req.method === 'GET') {
++    const slug = new URL(req.url ?? '', 'http://x').searchParams.get('slug') ?? '';
++    const f = SLUG.test(slug) ? join(projDir(slug), 'report.html') : '';
++    if (!f || !existsSync(f)) return sendJson(res, 404, { error: 'no report yet' });
++    const data = readFileSync(f); res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': data.length, 'Cache-Control': 'no-cache' }); res.end(data); return;
++  }
++  if (path === '/api/ba/start' && req.method === 'POST') { const r = startProject((await readJson(req)) as Record<string, unknown>); return sendJson(res, r.error ? 400 : 200, r); }
++  if (path === '/api/ba/ask' && req.method === 'POST') return sendJson(res, 200, await askMember((await readJson(req)) as Record<string, unknown>));
++  if (path === '/api/ba/auth/logout' && req.method === 'POST') {
++    await readJson(req);
++    const bin = process.env.HABBLAUD_CLAUDE_BIN || 'claude';
++    const r = await new Promise<{ ok: boolean; out: string }>((resolve) => execFile(bin, ['auth', 'logout'], { timeout: 30000, windowsHide: true, shell: process.platform === 'win32' && /\.(cmd|bat)$/i.test(bin) },
++      (err, out, errOut) => resolve({ ok: !err, out: String(out) + String(errOut) })));
++    authCache = undefined;
++    return sendJson(res, r.ok ? 200 : 500, r.ok ? { ok: true } : { error: 'Could not sign out: ' + r.out.trim().slice(0, 200) });
++  }
++  if (path === '/api/ba/auth' && req.method === 'GET') { if (new URL(req.url ?? '', 'http://x').searchParams.has('fresh')) authCache = undefined; return sendJson(res, 200, await auth()); }
++  if (path === '/api/ba/studio' && req.method === 'GET') return sendJson(res, 200, studioInfo());
++  if (path === '/api/ba/studio/pick' && req.method === 'POST') { await readJson(req); return sendJson(res, 200, await pickFolder(STUDIO())); }
++  if (path === '/api/ba/studio' && req.method === 'POST') {
++    const b = (await readJson(req)) as { path?: unknown };
++    if (typeof b?.path !== 'string' || !b.path.trim()) return sendJson(res, 400, { error: 'Choose a folder first.' });
++    const r = await useFolder(b.path.trim());
++    return sendJson(res, r.error ? 422 : 200, r.error ? { error: `Can't save reports there: ${r.error}` } : { ...studioInfo(), path: r.path });
++  }
++  if (path === '/api/ba/delete' && req.method === 'POST') {
++    // "Delete" moves the project into <studio>/.projects/_deleted (it can still be brought back from there)
++    const b = (await readJson(req)) as { slug?: unknown };
++    const slug = typeof b?.slug === 'string' && SLUG.test(b.slug) && !b.slug.startsWith('_') ? b.slug : '';
++    const src = slug ? projDir(slug) : '';
++    if (!src || !existsSync(join(src, 'project.json'))) return sendJson(res, 404, { error: 'Project not found.' });
++    const bin = join(WORK(), '_deleted'); mkdirSync(bin, { recursive: true });
++    const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
++    const fin = finalDir(src);
++    try {
++      if (fin) renameSync(fin, join(bin, `${slug}_${stamp}_report`));
++      renameSync(src, join(bin, `${slug}_${stamp}`));
++    } catch (e) { return sendJson(res, 409, { error: `Could not delete it — is a file of this research still open (e.g. a CSV in Excel)? ${(e as Error).message}` }); }
++    return sendJson(res, 200, { ok: true, movedTo: bin });
++  }
++  if (path === '/api/ba/open' && req.method === 'POST') {
++    const b = (await readJson(req)) as { slug?: unknown; what?: unknown };
++    if (b?.what === 'studio') { if (!existsSync(STUDIO())) return sendJson(res, 404, { error: 'not found' }); openPath(STUDIO()); return sendJson(res, 200, { ok: true }); }
++    const slug = typeof b?.slug === 'string' && SLUG.test(b.slug) ? b.slug : '';
++    if (!slug) return sendJson(res, 400, { error: 'bad project' });
++    const base = projDir(slug), fin = finalDir(base);
++    const pick = (finalName: string, work: string) => (fin && existsSync(join(fin, finalName)) ? join(fin, finalName) : join(base, work));
++    const target = b.what === 'report' ? pick('Niche report.html', 'report.html') : b.what === 'books' ? pick('Books.csv', 'analysis.csv')
++      : b.what === 'keywords' ? pick('Keywords.csv', 'keywords.csv') : fin ?? base;
++    if (!existsSync(target)) return sendJson(res, 404, { error: 'not found' });
++    openPath(target); return sendJson(res, 200, { ok: true });
++  }
++  sendJson(res, 404, { error: 'not found' });
++}
+diff --git a/server/http/guard.ts b/server/http/guard.ts
+index 51263a3..2a8ab44 100644
+--- a/server/http/guard.ts
++++ b/server/http/guard.ts
+@@ -132,7 +132,9 @@ export function createRequestGuard(opts: GuardOptions = {}): (req: IncomingMessa
+       return true;
+     }
+     const path = (req.url ?? '/').split('?')[0];
+-    if (path.startsWith('/api/') && !isJsonContentType(req.headers['content-type'])) {
++    // (StoryStream had a raw book upload here; OceanFinder has none)
++    const baUpload = false;
++    if (path.startsWith('/api/') && !baUpload && !isJsonContentType(req.headers['content-type'])) {
+       reject(res, 415, tr('Envie o corpo como JSON (Content-Type: application/json).'));
+       return true;
+     }
+diff --git a/server/http/pty.ts b/server/http/pty.ts
+index b243fda..49c81fd 100644
+--- a/server/http/pty.ts
++++ b/server/http/pty.ts
+@@ -85,7 +85,7 @@ export function createPtyRoutes(ptys: PtyManager): (req: IncomingMessage, res: S
+       if (method === 'GET') return sendJson(res, 200, { status: ptys.status(), ptys: ptys.list() });
+       if (method !== 'POST') return notAllowed(res, 'GET, POST');
+       const body = (await readJson(req)) as Record<string, unknown>;
+-      return sendJson(res, 201, ptys.create({ cwd: body?.cwd, account: body?.account, cols: body?.cols, rows: body?.rows }));
++      return sendJson(res, 201, ptys.create({ cwd: body?.cwd, account: body?.account, cols: body?.cols, rows: body?.rows, prompt: body?.prompt, login: body?.login, resume: body?.resume }));
+     }
+     const id = decode(rawId);
+     if (act === 'stream') {
+diff --git a/server/index.ts b/server/index.ts
+index 0fb8efb..1fa2dcb 100644
+--- a/server/index.ts
++++ b/server/index.ts
+@@ -139,7 +139,9 @@ const office = new Office({
+   messages: config.messages ? () => late.messages?.reachable() ?? new Set() : undefined,
+   ptys: () => (late.ptys ? { status: late.ptys.status(), list: late.ptys.list() } : { status: { enabled: false, reason: late.ptyOff ?? tr('desligado') }, list: [] }),
+   updates: () => updates.status(),
+-  pinnedRooms: () => departments?.list().map((d) => d.folder) ?? [],
++  // Book Agency: the Writers' Room (studio) and Production are always there, even when nobody is working
++  pinnedRooms: () => [...(departments?.list().map((d) => d.folder) ?? []),
++    ...(process.env.OCEANFINDER_STUDIO ? [process.env.OCEANFINDER_STUDIO, join(process.env.OCEANFINDER_STUDIO, 'Production')] : [])],
+   staff: (agentId) => {
+     const e = employeeOf(agentId);
+     // Conta sem uso: o KoJi espera para trazê-lo de volta (departments/keeper.ts).
+diff --git a/server/model/office.ts b/server/model/office.ts
+index becd9b6..6938c3f 100644
+--- a/server/model/office.ts
++++ b/server/model/office.ts
+@@ -33,6 +33,7 @@ import type { NameStore, StoredCharacter } from './names';
+ import { PeerDirectory } from './peers';
+ import { pathKey } from './room-aliases';
+ import { normalizeCwd, roomDisplayNames, SlotAllocator } from './rooms';
++import { join } from 'node:path';
+ import { tr } from '../../shared/i18n';
+ 
+ export const OFFLINE_GRACE_MS = 20_000;
+@@ -396,6 +397,13 @@ export class Office {
+   // ---------------------------------------------------------------- agentes principais
+ 
+   addMain(p: MainInput): void {
++    // Book Agency: a private office — only sessions working inside the studio folder walk in.
++    const studio = process.env.OCEANFINDER_STUDIO;
++    if (studio) {
++      const norm = (x: string) => x.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
++      const c = norm(p.cwd || ''), s0 = norm(studio);
++      if (c !== s0 && !c.startsWith(s0 + '/')) return;
++    }
+     const now = this.now();
+     const existing = this.agents.get(p.id);
+     if (existing) {
+@@ -409,7 +417,7 @@ export class Office {
+     const chosen = this.roomCharacter(roomId, p.id, p.sessionId);
+     // A mesma sessão retomada noutro processo (ex.: "Assumir aqui") mantém o nome, mesmo com o processo antigo
+     // ainda saindo do escritório.
+-    const person = chosen ?? this.deps.names.assign(p.sessionId, this.takenNames(undefined, p.sessionId));
++    const person = chosen ?? (process.env.HABBLAUD_MAIN_NAME ? { name: process.env.HABBLAUD_MAIN_NAME, look: 'm' as const } : this.deps.names.assign(p.sessionId, this.takenNames(undefined, p.sessionId)));
+     const info: AgentInfo = {
+       id: p.id,
+       kind: 'main',
+@@ -426,7 +434,8 @@ export class Office {
+       lastEventAt: p.startedAt,
+       statusSince: now,
+       stats: zeroStats(),
+-      seed: chosen?.seed ?? hash32(p.id),
++      // Book Agency: always the same Director (same face) whatever session/project it works on
++      seed: chosen?.seed ?? (process.env.HABBLAUD_MAIN_NAME && !chosen ? hash32('main:' + process.env.HABBLAUD_MAIN_NAME) : hash32(p.id)),
+     };
+     if (p.provider && p.provider !== 'claude') info.provider = p.provider;
+     if (p.title) info.title = p.title;
+@@ -651,7 +660,8 @@ export class Office {
+     // Os shells morrem com a sessão.
+     delete info.shells;
+     delete rec.shellWait;
+-    rec.removeAt = now + OFFLINE_GRACE_MS;
++    // Book Agency: only one Director in the office — the previous project's one leaves right away
++    rec.removeAt = now + (process.env.OCEANFINDER_STUDIO ? 1500 : OFFLINE_GRACE_MS);
+     // Subagentes ainda presentes saem junto.
+     for (const sub of this.descendants(id)) {
+       delete sub.info.shells;
+@@ -711,9 +721,16 @@ export class Office {
+     }
+     // Ajudante que trabalha noutra sala (a sala de função que o pai chamou): entra lá e vai entregar na sala do pai.
+     const own = p.cwd ? this.roomIdFor(p.cwd) : undefined;
+-    const roomId = own && own !== parent.info.roomId && !own.startsWith(`${parent.info.roomId}/`) ? own : parent.info.roomId;
++    let roomId = own && own !== parent.info.roomId && !own.startsWith(`${parent.info.roomId}/`) ? own : parent.info.roomId;
++    // Book Agency: two work rooms — writers stay in the Writers' Room with the Director, production goes next door.
++    const PRODUCTION = new Set(['data-analyst', 'title-strategist', 'trademark-checker', 'report-writer']);
++    if (process.env.OCEANFINDER_STUDIO && PRODUCTION.has((p.role ?? '').split(':').pop() ?? '')) roomId = normalizeCwd(join(process.env.OCEANFINDER_STUDIO, 'Production'));
+     if (roomId !== parent.info.roomId) this.ensureRoom(roomId, now);
+-    const person = this.deps.names.assign(p.id, this.takenNames());
++    // Book Agency: plugin agents appear under their job title (Writer, Illustrator...) instead of a random name.
++    const ROLE_NAMES: Record<string, string> = { 'market-scout': 'Market Scout', 'keyword-researcher': 'Keyword Researcher', 'trend-scout': 'Trend Scout', 'season-checker': 'Season Checker', 'review-auditor': 'Review Auditor', 'data-analyst': 'Data Analyst', 'title-strategist': 'Title Strategist', 'trademark-checker': 'Trademark Checker', 'report-writer': 'Report Writer' };
++    const roleName = ROLE_NAMES[(p.role ?? '').split(':').pop() ?? ''];
++    const roleKey = (p.role ?? '').split(':').pop() ?? '';
++    const person = roleName ? { name: roleName, look: (hash32('role:' + roleKey) % 2 ? 'f' : 'm') as 'f' | 'm' } : this.deps.names.assign(p.id, this.takenNames());
+     const info: AgentInfo = {
+       id: p.id,
+       kind: 'sub',
+@@ -731,7 +748,7 @@ export class Office {
+       lastEventAt: p.startedAt,
+       statusSince: now,
+       stats: zeroStats(),
+-      seed: hash32(p.id),
++      seed: roleName && ![...this.agents.values()].some((r) => r.info.kind === 'sub' && r.info.name === roleName && r.removeAt === undefined) ? hash32('role:' + roleKey) : hash32(p.id),
+     };
+     const provider = p.provider ?? parent.info.provider;
+     if (provider) info.provider = provider;
+@@ -750,7 +767,7 @@ export class Office {
+     info.status = 'done';
+     info.statusSince = now;
+     delete info.shells;
+-    rec.removeAt = now + DONE_GRACE_MS;
++    rec.removeAt = now + (process.env.OCEANFINDER_STUDIO && info.id.includes(':') ? 4000 : DONE_GRACE_MS);
+     if (!this.booting && info.activity?.kind !== 'done') {
+       const act: Activity = { id: `${id}#done:${++this.seq}`, at: now, ...SPECIAL.turnDone(now - info.startedAt), durationMs: now - info.startedAt };
+       this.addActivity(id, act, true);
+@@ -1094,9 +1111,39 @@ export class Office {
+   // ---------------------------------------------------------------- relógio
+ 
+   /** Avança o demo e remove quem já cumpriu o período de graça. Chamar a cada ~250 ms. */
++  /**
++   * OceanFinder: the 9 team members always live in the office. When idle they sit at their desk or chat in the
++   * Kitchen / Lounge; when the Director gives one of them a job, that member (same name and face) is the one working.
++   */
++  private baResidents(now: number): void {
++    const studio = process.env.OCEANFINDER_STUDIO; if (!studio) return;
++    const TEAM: Array<[string, string, boolean]> = [['market-scout', 'Market Scout', false], ['keyword-researcher', 'Keyword Researcher', false], ['trend-scout', 'Trend Scout', false],
++      ['season-checker', 'Season Checker', false], ['review-auditor', 'Review Auditor', false], ['data-analyst', 'Data Analyst', true], ['title-strategist', 'Title Strategist', true], ['trademark-checker', 'Trademark Checker', true], ['report-writer', 'Report Writer', true]];
++    const account = [...this.agents.values()].find((r) => r.info.kind === 'main' && !r.info.id.startsWith('ba:'))?.info.account ?? 'A';
++    // OceanFinder: the team is always in the office (idle at their desks, in the Kitchen or the Lounge) so the
++    // customer sees who works for them from the first minute; a member with a job is the one who walks to work.
++    let changed = false;
++    for (const [role, name, prod] of TEAM) {
++      const id = `ba:${role}`;
++      const busy = [...this.agents.values()].some((r) => r.info.kind === 'sub' && r.info.name === name && r.removeAt === undefined);
++      const have = this.agents.get(id);
++      if (busy) { if (have) { this.agents.delete(id); changed = true; } continue; }
++      // stay "awake" (between 5 and 10 min idle): free to chat in the Kitchen / Lounge, never asleep at the desk
++      if (have) { if (now - have.info.statusSince > 8 * 60_000) { have.info.statusSince = now - 5.5 * 60_000; changed = true; } continue; }
++      const roomId = this.roomIdFor(prod ? join(studio, 'Production') : studio);
++      this.ensureRoom(roomId, now);
++      const info: AgentInfo = { id, kind: 'main', roomId, name, look: hash32('role:' + role) % 2 ? 'f' : 'm', role: 'Team member', title: 'Free — waiting for the next niche',
++        sessionId: id, account, status: 'idle', recent: [], tasks: [], startedAt: now, lastEventAt: now, statusSince: now - 600_000, stats: zeroStats(), seed: hash32('role:' + role) };
++      info.statusSince = now - 5.5 * 60_000;
++      this.agents.set(id, { info, history: [] }); changed = true;
++    }
++    if (changed) { this.recomputeRoomNames(); this.markDirty(); }
++  }
++
+   tick(): void {
+     const now = this.now();
+     this.flushArrivals(now);
++    this.baResidents(now);
+     if (this.demo) {
+       const r = this.demo.tick(now);
+       if (r.changed) {
+@@ -1176,7 +1223,9 @@ export class Office {
+    * (editor de personagem de antes) não vale, senão qualquer sessão de fora aparecia com um nome dado pela pessoa.
+    */
+   private isDepartmentRoom(roomId: string): boolean {
+-    const pinned = this.deps.pinnedRooms?.() ?? [];
++    // Book Agency: the Writers' Room / Production are kept on the map but are not "department" rooms (no staff cards)
++    const studio = process.env.OCEANFINDER_STUDIO;
++    const pinned = (this.deps.pinnedRooms?.() ?? []).filter((p) => !studio || (pathKey(p) !== pathKey(studio) && pathKey(p) !== pathKey(join(studio, 'Production'))));
+     if (!pinned.length) return false;
+     const key = pathKey(this.rooms.get(roomId)?.path ?? roomId);
+     return pinned.some((p) => pathKey(p) === key);
+diff --git a/server/model/rooms.ts b/server/model/rooms.ts
+index e911304..f920f18 100644
+--- a/server/model/rooms.ts
++++ b/server/model/rooms.ts
+@@ -39,7 +39,10 @@ export function roomDisplayNames(rooms: ReadonlyMap<string, string>): Map<string
+     }
+     if (!grew) break;
+   }
+-  return new Map([...rooms.keys()].map((id) => [id, nameOf(id)]));
++  // Book Agency: the studio is the "Writers' Room", its Production subfolder is the "Production" room
++  const studio = process.env.OCEANFINDER_STUDIO?.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
++  const label = (id: string) => { const k = id.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase(); return !studio ? undefined : k === studio ? 'Research Room' : k === studio + '/production' ? 'Strategy Room' : undefined; };
++  return new Map([...rooms.keys()].map((id) => [id, label(id) ?? nameOf(id)]));
+ }
+ 
+ /**
+diff --git a/server/pty/manager.ts b/server/pty/manager.ts
+index 9b30740..42a2f50 100644
+--- a/server/pty/manager.ts
++++ b/server/pty/manager.ts
+@@ -1,3 +1,4 @@
++import { homedir } from 'node:os';
+ // Terminal interativo: o KoJi abre o Claude Code num pseudo-terminal (node-pty) e o navegador mostra e
+ // controla esse terminal (xterm.js). Saída via SSE em GET /api/pty/:id/stream; entrada, redimensionamento e
+ // encerramento via POST (rotas em http/pty.ts).
+@@ -9,7 +10,7 @@
+ //
+ // Segurança: quem controla um terminal destes executa comandos na máquina. O recurso é opt-in (HABBLAUD_PTY=1),
+ // as rotas só aceitam conexões do próprio computador (ver http/pty.ts) e ele fica desligado no Docker.
+-import { chmodSync, readFileSync, statSync } from 'node:fs';
++import { chmodSync, readFileSync, statSync , mkdirSync} from 'node:fs';
+ import type { IncomingMessage, ServerResponse } from 'node:http';
+ import { createRequire } from 'node:module';
+ import { dirname, isAbsolute, join, resolve } from 'node:path';
+@@ -230,8 +231,16 @@ export class PtyManager {
+   }
+ 
+   /** Abre uma sessão nova do Claude Code na pasta (`cwd` absoluto), na conta pedida (ou na padrão). */
+-  create(p: { cwd: unknown; account?: unknown; cols?: unknown; rows?: unknown }): PtyInfo {
+-    return this.spawn(this.plan(p, this.takeovers.size));
++  create(p: { cwd: unknown; account?: unknown; cols?: unknown; rows?: unknown; prompt?: unknown; login?: unknown; resume?: unknown }): PtyInfo {
++    // Book Agency: "@studio" = the studio folder (OCEANFINDER_STUDIO); `prompt` = first message of the session.
++    if (p.cwd === '@studio' && process.env.OCEANFINDER_STUDIO) {
++      mkdirSync(process.env.OCEANFINDER_STUDIO, { recursive: true });
++      p = { ...p, cwd: process.env.OCEANFINDER_STUDIO };
++    }
++    const prompt = typeof p.prompt === 'string' && p.prompt.length <= 4000 && !p.prompt.startsWith('-') ? p.prompt : undefined;
++    // Book Agency: reopen a project's own conversation (`claude --resume <session>`)
++    const resume = typeof p.resume === 'string' && /^[0-9a-f-]{36}$/i.test(p.resume) ? p.resume : undefined;
++    return this.spawn(this.plan(p, this.takeovers.size), { prompt, login: p.login === true, resume });
+   }
+ 
+   /**
+@@ -413,14 +422,16 @@ export class PtyManager {
+     }
+     if (!isDir) throw new PtyError(400, tr('pasta não encontrada: {0}', [cwd]));
+     const accounts = this.opts.accounts();
+-    const account = typeof p.account === 'string' ? accounts.find((a) => a.id === p.account) : (accounts.find((a) => a.isDefault) ?? accounts[0]);
++    let account = typeof p.account === 'string' ? accounts.find((a) => a.id === p.account) : (accounts.find((a) => a.isDefault) ?? accounts[0]);
++    // Book Agency: brand-new install (no Claude account folder yet) -> use the default ~/.claude so the customer can sign in.
++    if (!account && !accounts.length && typeof p.account !== 'string') account = { id: 'A', isDefault: true, dir: join(homedir(), '.claude') } as unknown as typeof accounts[number];
+     if (!account) throw new PtyError(400, tr('conta desconhecida'));
+     const running = [...this.ptys.values()].filter((t) => t.info.exitedAt === undefined).length;
+     if (running + Math.max(0, reserved) >= MAX_PTYS) throw new PtyError(429, tr('limite de {0} terminais abertos', [MAX_PTYS]));
+     return { cwd, account, cols: clampInt(p.cols, 20, 400, 100), rows: clampInt(p.rows, 5, 200, 30) };
+   }
+ 
+-  private spawn(plan: SpawnPlan, p: { resume?: string; from?: string } = {}): PtyInfo {
++  private spawn(plan: SpawnPlan, p: { resume?: string; from?: string; prompt?: string; login?: boolean } = {}): PtyInfo {
+     const spawn = this.opts.spawn;
+     if (!spawn) throw new PtyError(503, tr('terminal desligado: {0}', [this.opts.disabledReason ?? tr('indisponível')]));
+     const { cwd, account, cols, rows } = plan;
+@@ -431,7 +442,7 @@ export class PtyManager {
+ 
+     let proc: PtyProcess;
+     try {
+-      const args = p.resume ? ['--resume', p.resume] : [];
++      const args = p.login ? ['auth', 'login', '--claudeai'] : p.resume ? ['--resume', p.resume] : p.prompt ? [p.prompt] : [];
+       proc = spawn(this.opts.claudeBin, args, { cwd, cols, rows, env });
+     } catch (err) {
+       throw new PtyError(500, tr('não consegui abrir o Claude Code: {0}', [errMsg(err)]));
+diff --git a/shared/locales/en.ts b/shared/locales/en.ts
+index 13dd140..e91297e 100644
+--- a/shared/locales/en.ts
++++ b/shared/locales/en.ts
+@@ -549,7 +549,7 @@ export const EN: Readonly<Record<string, string>> = {
+   "O servidor do KoJi não responde. Confira se ele está rodando (npm run dev ou npm start); seguimos tentando.": "The KoJi server isn't responding. Check that it's running (npm run dev or npm start); we'll keep trying.",
+   "Não foi possível conectar ao servidor do KoJi. Tentando de novo…": "Couldn't connect to the KoJi server. Retrying…",
+   "Ver demonstração": "View demo",
+-  "O escritório está vazio": "The office is empty",
++  "O escritório está vazio": "Your studio is ready",
+   "Não foi possível ligar a demonstração.": "Couldn't start the demo.",
+   "Tentar agora": "Try now",
+   "Sem conexão com o servidor do KoJi há algum tempo. O escritório mostra o último estado conhecido.": "No connection to the KoJi server for a while. The office shows the last known state.",
+@@ -621,7 +621,7 @@ export const EN: Readonly<Record<string, string>> = {
+   // client/src/ui/provider.ts
+   "Conta desconhecida": "Unknown account",
+   " · plano {0}": " · {0} plan",
+-  "Abra o Claude Code em qualquer projeto{0} e veja seu agente chegar.": "Open Claude Code in any project{0} and watch your agent arrive.",
++  "Abra o Claude Code em qualquer projeto{0} e veja seu agente chegar.": "Press 🔍 New research to start. Your team will walk in and get to work.",
+   "Abra o Claude Code{0} ou o Codex em qualquer projeto e veja seu agente chegar.": "Open Claude Code{0} or Codex in any project and watch your agent arrive.",
+   "Para ver o Codex ao vivo e aprovar pelo escritório: `npm run codex:install` e aprove os hooks em `/hooks` no Codex.": "To see Codex live and approve from the office: `npm run codex:install`, then approve the hooks in `/hooks` in Codex.",
+   "Pergunta antes de quase tudo": "Asks before almost everything",
+@@ -879,7 +879,7 @@ export const EN: Readonly<Record<string, string>> = {
+   "Subagentes em atividade": "Active subagents",
+   "precisa de você": "needs you",
+   "precisam de você": "need you",
+-  "Agentes esperando sua resposta no terminal": "Agents waiting for your reply in the terminal",
++  "Agentes esperando sua resposta no terminal": "Agents waiting for your reply in the chat",
+   "Agentes de demonstração ligados (desligue em Configurações)": "Demo agents on (turn them off in Settings)",
+   "Resumo do escritório": "Office summary",
+   "{0}. Clique para ir até o primeiro.": "{0}. Click to go to the first one.",
+@@ -1447,7 +1447,7 @@ export const EN: Readonly<Record<string, string>> = {
+   "Shell falhou: ": "Shell failed: ",
+   "Shell interrompido: ": "Shell interrupted: ",
+   "Shell terminou: ": "Shell finished: ",
+-  "responder no terminal": "answer in the terminal",
++  "responder no terminal": "answer in the chat",
+   "responder uma pergunta": "answer a question",
+   "aprovar o pedido de um worker": "approve a worker's request",
+   "aprovar acesso do sandbox": "approve sandbox access",

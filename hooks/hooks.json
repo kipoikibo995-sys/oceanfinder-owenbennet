@@ -1,0 +1,8 @@
+{
+  "description": "Answer Claude's permission requests and questions from the OceanFinder office (on localhost). Only acts in a Claude session the office started; in every other session it exits at once and the terminal asks as usual.",
+  "hooks": {
+    "PermissionRequest": [
+      { "matcher": "*", "hooks": [ { "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/permission-hook.mjs\"", "timeout": 86430, "statusMessage": "Waiting for your answer in the office" } ] }
+    ]
+  }
+}

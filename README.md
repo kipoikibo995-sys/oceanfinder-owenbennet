@@ -10,9 +10,10 @@ a review audit and profit numbers. Find blue-ocean (low-competition) book niches
 | Director (`/oceanfinder`) | asks the brief, runs the team, sums up | `project.json` |
 | Market Scout | reads Amazon search pages and each book's page (price, format, reviews, BSR, date, pages, publisher) | `books.json`, `books.csv` |
 | Keyword Researcher | real Amazon autocomplete long-tails (alphabet soup + modifiers), 7 KDP keyword boxes | `keywords.json/csv`, `backend-keywords.md` |
-| Trend Scout | opens tabs on 43 platforms in 4 groups (other book stores, trend tools, low-content marketplaces, fiction communities), picked by book type; reads them, compares demand and lists sub-niches to validate on Amazon | `platforms/`, `platforms.md`, `candidates.json` |
+| Trend Scout | opens tabs on 38 platforms (each link checked by hand in a real Chrome) in 4 groups (other book stores, trend tools, low-content marketplaces, fiction communities), picked by book type; reads them, compares demand and lists sub-niches to validate on Amazon | `platforms/`, `platforms.md`, `candidates.json` |
+| Season Checker | 5-year Google Trends curve: seasonal or all-year, peak months, publish-by month, trend | `season.json` |
 | Data Analyst | sales and revenue estimates per book, niche score 0–100, verdict, profit scenarios | `analysis.json/csv`, `profit.json`, `verdict.md` |
-| Review Auditor | what readers love, hate and wish existed | `reviews.json`, `review-audit.md` |
+| Review Auditor | what readers love, hate and wish existed, from Amazon's own "Customers say" summaries, topics and star split of the books with the most reviews (Amazon shows single reviews only to signed-in visitors) | `reviews.json`, `review-audit.md` |
 | Title Strategist | 10 original title and subtitle ideas, description hook, gaps | `ideas.md` |
 | Trademark Checker | first-pass trademark and copyright risk screen | `trademark.md` |
 | Report Writer | sortable HTML dashboard with CSV export, copied to your folder | `report.html` |
@@ -57,6 +58,7 @@ node engine/keywords.js --seed "coloring book for adults" --market us
 node engine/analyze.js <project>       # estimates + niche score
 node engine/profit.js --format paperback --pages 120 --price 9.99 --bsr 50000
 node engine/estimate.js 25000 us       # BSR -> sales/day
+node engine/season.js <project>        # Google Trends season -> season.json (or --keyword "..." --market us)
 node engine/research.js <project>      # tabs on many platforms + page texts
 node engine/research.js --topic "cozy witch coloring" --platforms @lowcontent --open-only
 node engine/research.js --list         # all platforms and presets
@@ -67,8 +69,8 @@ Settings: `OCEANFINDER_HEADLESS=0` shows the Chrome window (solve a robot check 
 `OCEANFINDER_STUDIO=<folder>`.
 
 ## Niche score
-- 35% demand: share of the top 20 organic books under BSR 100k.
-- 30% weak competition: median review count.
+- 30% demand: share of the ranked organic books (top 20) under BSR 100k.
+- 35% weak competition: the review count a newcomer has to match (median of the page, or of the books that sell when that is higher).
 - 25% opening: sellers under 100k with fewer than 100 reviews, new sellers (less than 12 months old), indie share.
 - 10% ad pressure: share of sponsored results.
 
@@ -84,3 +86,16 @@ Settings: `OCEANFINDER_HEADLESS=0` shows the Chrome window (solve a robot check 
 ## Roadmap
 BSR and price history (Time under BSR, Season check) need a history source (Keepa API or OceanFinder's own tracker),
 a live pixel office like StoryStream, Hunting Books shortlist across many keywords, cover mock-up studio, installers and licensing.
+
+## The pixel office
+
+Double-click **START** and OceanFinder opens a pixel office in your browser (http://localhost:4849) where you watch the team work:
+
+- **Research Room** — Market Scout, Keyword Researcher, Trend Scout, Season Checker, Review Auditor
+- **Strategy Room** — Data Analyst, Title Strategist, Trademark Checker, Report Writer
+- **🔍 New research** — one window: keyword, marketplace (US, UK, DE, FR, IT, ES, NL, CA, AU), format, depth, kind of book, extras. No questions in the chat.
+- **📂 My niches** — every research with its score; the report opens inside the office (or in your browser), plus Books.csv / Keywords.csv.
+- Chat with the Director (or click a team member) to change filters, try a long-tail keyword or redo one part.
+
+The office engine is KoJi (habblaud, MIT — see `office/LICENSE-KoJi`); OceanFinder's changes are in `office/koji-oceanfinder.patch`.
+In Claude Code you can also open it with `/oceanfinder:office`.

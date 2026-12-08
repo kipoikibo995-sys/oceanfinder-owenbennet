@@ -1,54 +1,84 @@
 #!/usr/bin/env node
-// OceanFinder launcher core (run by START after Node + Claude Code exist):
-// 1) add the plugin to Claude Code  2) engine packages + Chrome check  3) studio folder with pre-approved permissions
-// 4) open Claude Code in a new terminal window, in the studio folder, with /oceanfinder ready.
-const fs = require('fs'), path = require('path'), os = require('os');
-const { spawn, spawnSync } = require('child_process');
+// OceanFinder launcher core (called by START after Node + Claude Code exist).
+// 1) install/refresh the plugin in Claude Code  2) tools (setup.js)  3) studio folder + permissions
+// 4) start the office with the in-office terminal on  5) open it in the browser
+const fs = require('fs'), path = require('path'), os = require('os'), http = require('http');
+const { spawn, execFileSync, spawnSync } = require('child_process');
 const APP = path.resolve(__dirname, '..');
+const CLAUDE = process.env.OCEANFINDER_CLAUDE || 'claude';
+const studio = require('./studio');
+const STUDIO = studio.current().path; // chosen by the customer in the office on first run (default Documents/OceanFinder)
+const PORT = +(process.env.OCEANFINDER_OFFICE_PORT || 4849), URL = `http://localhost:${PORT}`;
 const say = m => console.log('  ' + m);
-const win = process.platform === 'win32';
-const quote = a => win && /[\s&()^|<>]/.test(a) ? `"${a}"` : a;
-const claude = args => {
-  const r = spawnSync(quote('claude'), args.map(quote), { encoding: 'utf8', shell: win, windowsHide: true });
-  if (r.status) say(`(claude ${args.slice(0, 2).join(' ')}: ${String(r.stderr || r.stdout || '').trim().split('\n').pop()})`);
+// progress for the setup window: "@@ <percent>|<title>|<detail>" ("@@ done|..." / "@@ error|..." at the end)
+const step = (pct, title, detail = '') => console.log(`@@ ${pct}|${title}|${detail}`);
+// with shell:true arguments are not quoted: a path like C:\Users\John Smith\... would split in two
+const quote = a => process.platform === 'win32' && /[\s&()^|<>]/.test(a) ? `"${a}"` : a;
+const run = (args) => {
+  const r = spawnSync(quote(CLAUDE), args.map(quote), { encoding: 'utf8', shell: process.platform === 'win32', windowsHide: true });
+  if (r.status) say(`claude ${args.slice(0, 2).join(' ')}: ${String(r.stderr || r.stdout || '').trim().split('\n').pop()}`);
   return r;
 };
 
-// 1) plugin (only when this version is not installed yet)
-const VER = require(path.join(APP, '.claude-plugin', 'plugin.json')).version;
-if (!fs.existsSync(path.join(os.homedir(), '.claude', 'plugins', 'cache', 'oceanfinder', 'oceanfinder', VER))) {
-  say('Connecting OceanFinder to Claude…');
-  claude(['plugin', 'marketplace', 'add', APP]); claude(['plugin', 'marketplace', 'update', 'oceanfinder']);
-  claude(['plugin', 'install', 'oceanfinder@oceanfinder']); claude(['plugin', 'update', 'oceanfinder@oceanfinder']);
+function up() { return new Promise(r => { const q = http.get(URL, res => { res.resume(); r(true); }); q.on('error', () => r(false)); q.setTimeout(1500, () => { q.destroy(); r(false); }); }); }
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+function openUrl(u) {
+  const c = process.platform === 'win32' ? ['cmd', ['/c', 'start', '""', u]] : process.platform === 'darwin' ? ['open', [u]] : ['xdg-open', [u]];
+  try { spawn(c[0], c[1], { detached: true, stdio: 'ignore', windowsHide: true, windowsVerbatimArguments: process.platform === 'win32' }).unref(); } catch {}
 }
 
-// 2) engine
-say('Installing the research tools (one time)…');
-const s = spawnSync(process.execPath, [path.join(APP, 'bin', 'setup.js')], { encoding: 'utf8' });
-const out = (s.stdout || '') + (s.stderr || '');
-if (!/READY/.test(out)) { say('✗ ' + (out.trim().split('\n').pop() || 'setup failed')); process.exit(1); }
+// the office engine (KoJi) reads HABBLAUD_* variables: a computer that also runs another KoJi office must not
+// pass its settings (Telegram bot, departments, language...) to this one
+const CLEAN_ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^HABBLAUD_/i.test(k)));
 
-// 3) studio folder: reports go here; the team's own commands are pre-approved so the customer isn't asked every time
-const STUDIO = spawnSync(process.execPath, [path.join(APP, 'bin', 'studio.js')], { encoding: 'utf8' }).stdout.trim();
-const settings = path.join(STUDIO, '.claude', 'settings.json');
-fs.mkdirSync(path.dirname(settings), { recursive: true });
-fs.writeFileSync(settings, JSON.stringify({
-  permissions: { allow: ['Bash(node:*)', 'WebSearch', 'WebFetch', 'Read', 'Write(./.projects/**)', 'Edit(./.projects/**)'] },
-}, null, 2));
-fs.writeFileSync(path.join(STUDIO, 'CLAUDE.md'), `# OceanFinder studio\nThis folder holds KDP niche reports made by the OceanFinder team. To research a niche use /oceanfinder:oceanfinder <keyword>.\nAnswer in the customer's language.\n`);
+(async () => {
+  // 1) plugin
+  // the 4 plugin commands take 10-15 s: only when this version isn't in Claude's plugin cache yet
+  const VER = require(path.join(APP, '.claude-plugin', 'plugin.json')).version;
+  if (!fs.existsSync(path.join(os.homedir(), '.claude', 'plugins', 'cache', 'oceanfinder', 'oceanfinder', VER))) {
+    step(32, 'Connecting your research team', 'Adding OceanFinder to Claude');
+    run(['plugin', 'marketplace', 'add', APP]); run(['plugin', 'marketplace', 'update', 'oceanfinder']);
+    run(['plugin', 'install', 'oceanfinder@oceanfinder']); run(['plugin', 'update', 'oceanfinder@oceanfinder']);
+  }
 
-// 4) open Claude Code in a new terminal window, in the studio
-const first = '/oceanfinder:oceanfinder';
-say('Opening Claude Code…');
-if (win) {
-  const ps1 = path.join(STUDIO, '.claude', 'open-claude.ps1');
-  fs.writeFileSync(ps1, `$Host.UI.RawUI.WindowTitle = 'OceanFinder'\r\nSet-Location -LiteralPath '${STUDIO.replace(/'/g, "''")}'\r\nclaude '${first}'\r\n`);
-  spawn('cmd', ['/c', 'start', '"OceanFinder"', 'powershell', '-NoExit', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', `"${ps1}"`],
-    { detached: true, stdio: 'ignore', windowsVerbatimArguments: true }).unref();
-} else if (process.platform === 'darwin') {
-  const cmd = `cd ${JSON.stringify(STUDIO)} && export PATH=${JSON.stringify(process.env.PATH)} && claude ${JSON.stringify(first)}`;
-  spawnSync('osascript', ['-e', `tell application "Terminal" to do script ${JSON.stringify(cmd)}`, '-e', 'tell application "Terminal" to activate']);
-} else {
-  say(`Run:  cd "${STUDIO}" && claude "${first}"`);
-}
-say('✓ Done. In the Claude window: sign in the first time, then type the niche you want to research.');
+  // 2) tools (research engine + office terminal; no browser download: the customer's own Chrome or Edge is used)
+  const r = spawnSync(process.execPath, [path.join(APP, 'bin', 'setup.js')], { stdio: 'inherit', windowsHide: true });
+  if (r.status !== 0) { step('error', 'Setup could not finish', 'See the details below'); process.exit(1); }
+
+  // 3) studio folder, pre-approved permissions for the team's own commands
+  // the office only watches a Claude folder that already has projects/ + sessions/ (fresh machines don't yet)
+  for (const d of ['projects', 'sessions']) fs.mkdirSync(path.join(os.homedir(), '.claude', d), { recursive: true });
+  // a folder can be briefly busy (antivirus, OneDrive, the old office just stopped): try a few times before warning
+  for (let i = 1; ; i++) {
+    try { studio.prepare(STUDIO); break; }
+    catch (e) {
+      if (i < 4) { await sleep(700 * i); continue; }
+      say('Could not use the reports folder ' + STUDIO + ' (' + e.message + '). You can pick another one in the office.');
+      break;
+    }
+  }
+
+  // 4) office (restart so it picks up the terminal settings)
+  step(96, 'Opening your office', 'Almost there…');
+  let claudeBin = CLAUDE;
+  // `where` may list an npm shim without an extension first: prefer the real claude.exe
+  try { const found = execFileSync(process.platform === 'win32' ? 'where' : 'which', [CLAUDE]).toString().split(/\r?\n/).map(s => s.trim()).filter(Boolean); claudeBin = found.find(s => /\.exe$/i.test(s)) || found.find(s => /\.cmd$/i.test(s)) || found[0] || CLAUDE; } catch {}
+  if (!(await up())) {
+    // the office's own messages and any crash go to ~/.oceanfinder/office.log (the previous run's log is kept as .1)
+    const LOG = path.join(os.homedir(), '.oceanfinder', 'office.log');
+    try { if (fs.existsSync(LOG)) fs.renameSync(LOG, LOG + '.1'); } catch {}
+    let out = 'ignore'; try { out = fs.openSync(LOG, 'a'); fs.writeSync(out, `--- office started ${new Date().toISOString()}\n`); } catch {}
+    const child = spawn(process.execPath, [path.join(APP, 'office', 'dist', 'server', 'index.js')], {
+      detached: true, stdio: ['ignore', out, out], windowsHide: true, cwd: fs.existsSync(STUDIO) ? STUDIO : os.homedir(), // the reports folder may be on an unplugged drive
+      env: { ...CLEAN_ENV, HABBLAUD_PORT: String(PORT), HABBLAUD_LANG: 'en', HABBLAUD_MAIN_NAME: 'Director', HABBLAUD_UPDATE_CHECK: '0',
+        HABBLAUD_PTY: '1', HABBLAUD_CLAUDE_BIN: claudeBin, HABBLAUD_CODEX: '0', HABBLAUD_DATA_DIR: path.join(os.homedir(), '.oceanfinder', 'office-data'), OCEANFINDER_STUDIO: STUDIO, OCEANFINDER_APP: APP },
+    });
+    child.on('error', e => say('Could not start the office: ' + e.message));
+    child.unref();
+    for (let i = 0; i < 60 && !(await up()); i++) await sleep(250);
+  }
+  if (!(await up())) { step('error', 'The office did not start', 'Try START again, or restart your computer'); process.exit(1); }
+  if (!process.env.OCEANFINDER_NO_BROWSER) openUrl(URL);
+  console.log('');
+  step('done', 'Your office is open', 'It opened in your browser: ' + URL);
+})().catch(e => { step('error', 'Something went wrong', e.message); process.exit(1); });
