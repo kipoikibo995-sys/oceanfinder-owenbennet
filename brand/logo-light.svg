@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1640 512" width="1640" height="512" role="img" aria-label="OceanFinder"><defs>
+<linearGradient id="albg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1a93c8"/><stop offset=".5" stop-color="#0b4a70"/><stop offset="1" stop-color="#05161f"/></linearGradient>
+<radialGradient id="algl" cx=".28" cy=".2" r=".7"><stop offset="0" stop-color="#fff" stop-opacity=".28"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
+<linearGradient id="algd" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ffe9a6"/><stop offset=".5" stop-color="#fac34f"/><stop offset="1" stop-color="#ee9b1c"/></linearGradient>
+<linearGradient id="alsk" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#0a2d45"/><stop offset="1" stop-color="#136b97"/></linearGradient>
+<clipPath id="altile"><rect x="16" y="16" width="480" height="480" rx="116"/></clipPath>
+<clipPath id="allens"><circle cx="232" cy="218" r="112"/></clipPath>
+<filter id="alsh" x="-30%" y="-30%" width="160%" height="170%"><feDropShadow dx="0" dy="10" stdDeviation="11" flood-color="#020c12" flood-opacity=".5"/></filter>
+</defs>
+<rect x="16" y="16" width="480" height="480" rx="116" fill="url(#albg)"/>
+<g clip-path="url(#altile)">
+<path d="M0 372 C90 332 170 338 256 372 S430 410 520 362 V520 H0Z" fill="#1487b8" opacity=".35"/>
+<path d="M0 418 C100 384 180 392 256 420 S420 450 520 410 V520 H0Z" fill="#061c29" opacity=".55"/>
+<rect x="16" y="16" width="480" height="480" fill="url(#algl)"/>
+</g>
+<g filter="url(#alsh)">
+<path d="M318 304 L404 390" stroke="url(#algd)" stroke-width="44" stroke-linecap="round"/>
+<path d="M312 298 L334 320" stroke="#c97a0c" stroke-width="44"/>
+<g clip-path="url(#allens)">
+<rect x="110" y="96" width="250" height="250" fill="url(#alsk)"/>
+<path d="M100 214 C150 180 190 186 232 208 S316 238 372 200 V360 H100Z" fill="#36ade2"/>
+<path d="M100 248 C146 220 188 222 232 244 S318 274 372 240 V360 H100Z" fill="#9ee0fb"/>
+<path d="M100 286 C150 262 190 266 232 284 S320 308 372 280 V360 H100Z" fill="#ffffff"/>
+<path d="M276 132 Q280.68 153.32 302 158 Q280.68 162.68 276 184 Q271.32 162.68 250 158 Q271.32 153.32 276 132Z" fill="#ffe08a"/><path d="M306 186 Q307.8 194.2 316 196 Q307.8 197.8 306 206 Q304.2 197.8 296 196 Q304.2 194.2 306 186Z" fill="#ffffff"/>
+</g>
+<circle cx="232" cy="218" r="112" fill="none" stroke="url(#algd)" stroke-width="30"/>
+<circle cx="232" cy="218" r="97" fill="none" stroke="#04131c" stroke-opacity=".28" stroke-width="4"/>
+<path d="M158 178 A84 84 0 0 1 204 140" fill="none" stroke="#fff" stroke-opacity=".55" stroke-width="9" stroke-linecap="round"/>
+</g>
+<g font-family="'Segoe UI',Inter,'Helvetica Neue',Arial,sans-serif">
+<text x="552" y="284" font-size="172" font-weight="800" letter-spacing="-6" fill="#07212f">Ocean<tspan fill="#f2a624">Finder</tspan></text>
+<rect x="560" y="322" width="64" height="8" rx="4" fill="#36ade2"/>
+<text x="644" y="342" font-size="40" font-weight="600" letter-spacing="6" fill="#0f6f99">BLUE-OCEAN KDP NICHES, FOUND</text>
+</g></svg>
