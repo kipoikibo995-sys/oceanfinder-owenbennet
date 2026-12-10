@@ -143,9 +143,12 @@ async function launchShared() {
       const exe = browserExe(), dir = path.join(HOME, 'browser-profile');
       if (!exe) { try { fs.unlinkSync(lock); } catch {} return null; }
       fs.mkdirSync(dir, { recursive: true });
-      require('child_process').spawn(exe, [`--remote-debugging-port=${PORT}`, `--user-data-dir=${dir}`, '--no-first-run', '--no-default-browser-check', '--lang=en-US', '--window-size=1400,950',
-        '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows', 'about:blank'],
-        { detached: true, stdio: 'ignore' }).unref();
+      const flags = [`--remote-debugging-port=${PORT}`, `--user-data-dir=${dir}`, '--no-first-run', '--no-default-browser-check', '--lang=en-US', '--window-size=1400,950',
+        '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows', 'about:blank'];
+      // macOS: "open -g" starts the team's Chrome BEHIND the customer's work (starting the program directly puts it in front)
+      const app = process.platform === 'darwin' && !FRONT ? (exe.match(/^(.*\.app)\/Contents\/MacOS\//) || [])[1] : null;
+      const cp = require('child_process');
+      (app ? cp.spawn('open', ['-g', '-n', '-a', app, '--args', ...flags], { detached: true, stdio: 'ignore' }) : cp.spawn(exe, flags, { detached: true, stdio: 'ignore' })).on('error', () => {}).unref();
     }
     for (let i = 0; i < 40 && !(await sharedUp()); i++) await sleep(500);
     if (started) { try { fs.unlinkSync(lock); } catch {} }
@@ -177,9 +180,18 @@ async function launchShared() {
     waitForEvent: (n, o) => ctx.waitForEvent(n, o), // a new tab is NOT ours until the caller has checked it (own)
     addCookies: c => ctx.addCookies(c), addInitScript: f => ctx.addInitScript(f), on: () => {},
     close: async () => {
-      for (const pg of [...mine]) await pg.close().catch(() => {});
-      // nobody else at work (only empty tabs left): close the window
-      if (!ctx.pages().some(pg => !/^(about:blank|chrome:\/\/newtab\/?)$/.test(pg.url()))) { try { await (await browser.newBrowserCDPSession()).send('Browser.close'); } catch {} }
+      // The window STAYS OPEN between teammates: closing it after every job made Chrome start again for the next one,
+      // and each start put the window in front of the customer's work. An empty tab keeps it alive; a small helper
+      // (reap.js) closes the window a few minutes after the last teammate left. OCEANFINDER_FRONT=1: the old way.
+      const EMPTY = /^(about:blank(#.*)?|chrome:\/\/newtab\/?)$/;
+      if (FRONT) {
+        for (const pg of [...mine]) await pg.close().catch(() => {});
+        if (!ctx.pages().some(pg => !EMPTY.test(pg.url()))) { try { await (await browser.newBrowserCDPSession()).send('Browser.close'); } catch {} }
+      } else {
+        if (!ctx.pages().some(pg => !mine.has(pg))) await quietPage().catch(() => {});
+        for (const pg of [...mine]) await pg.close().catch(() => {});
+        try { require('child_process').spawn(process.execPath, [path.join(__dirname, 'reap.js')], { detached: true, stdio: 'ignore', windowsHide: true }).unref(); } catch {}
+      }
       await browser.close().catch(() => {});
     },
   };
