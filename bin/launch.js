@@ -40,6 +40,15 @@ const CLEAN_ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) =>
     run(['plugin', 'marketplace', 'add', APP]); run(['plugin', 'marketplace', 'update', 'oceanfinder']);
     run(['plugin', 'install', 'oceanfinder@oceanfinder']); run(['plugin', 'update', 'oceanfinder@oceanfinder']);
   }
+  // Claude works from its OWN copy of the plugin (the cache folder of this version), made when the plugin was first
+  // added: an update of the app with the same version number never reached it (new team rules, the usage reader...).
+  // Bring that copy up to date with the app at every start; a few small text files.
+  try {
+    const CACHE = path.join(os.homedir(), '.claude', 'plugins', 'cache', 'oceanfinder', 'oceanfinder', VER);
+    if (fs.existsSync(CACHE)) for (const d of ['agents', 'commands', 'skills', 'hooks', '.claude-plugin']) {
+      if (fs.existsSync(path.join(APP, d))) fs.cpSync(path.join(APP, d), path.join(CACHE, d), { recursive: true, force: true });
+    }
+  } catch { /* Claude keeps the copy it has */ }
 
   // 2) tools (research engine + office terminal; no browser download: the customer's own Chrome or Edge is used)
   const r = spawnSync(process.execPath, [path.join(APP, 'bin', 'setup.js')], { stdio: 'inherit', windowsHide: true });
