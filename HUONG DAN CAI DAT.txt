@@ -18,7 +18,8 @@ MAC
 
 LAN SAU
   Windows: bam dup bieu tuong "OceanFinder" tren Desktop.
-  Mac: mo Launchpad hoac Spotlight (Cmd + Space), go "OceanFinder". Tren Desktop cung co loi tat "OceanFinder".
+  Mac: mo Terminal, dan dong nay roi Enter:  bash ~/.oceanfinder/app/bin/start.sh
+       (Van phong dang chay roi thi bam "OceanFinder office" tren Desktop de mo lai trang.)
 
 BAO CAO duoc luu o: Documents/OceanFinder/<ten niche>/Niche report.html
 Can Google Chrome. Neu bao loi, chup man hinh gui lai.
