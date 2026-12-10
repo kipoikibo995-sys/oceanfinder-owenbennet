@@ -148,7 +148,9 @@ async function launchShared() {
       if (!exe) { try { fs.unlinkSync(lock); } catch {} return null; }
       fs.mkdirSync(dir, { recursive: true });
       const flags = [`--remote-debugging-port=${PORT}`, `--user-data-dir=${dir}`, '--no-first-run', '--no-default-browser-check', '--lang=en-US', '--window-size=1400,950',
-        '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows', 'about:blank'];
+        '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows', 'about:blank',
+        // REUSE (the Mac): the window starts with all the empty tabs a run needs, so no tab has to be opened later
+        ...(REUSE ? Array(11).fill('about:blank') : [])];
       // macOS: "open -g" starts the team's Chrome BEHIND the customer's work (starting the program directly puts it in front)
       const app = process.platform === 'darwin' && !FRONT ? (exe.match(/^(.*\.app)\/Contents\/MacOS\//) || [])[1] : null;
       const cp = require('child_process');
@@ -186,7 +188,7 @@ async function launchShared() {
     }
     return null;
   };
-  let blank = started ? ctx.pages().find(pg => pg.url() === 'about:blank') : null; // the tab Chrome opened with: the starter's first tab
+  let blank = started && !REUSE ? ctx.pages().find(pg => pg.url() === 'about:blank') : null; // the tab Chrome opened with: the starter's first tab
   // A new tab opens in the BACKGROUND: the ordinary way brings the team's window in front of whatever the customer is
   // doing, every time. The tab is found again by a mark in its address (teammates open tabs in the same window).
   const quietPage = async () => {
@@ -195,9 +197,12 @@ async function launchShared() {
     try {
       const mark = 'of' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
       const s = await browser.newBrowserCDPSession();
-      await s.send('Target.createTarget', { url: 'about:blank#' + mark, background: true });
+      const made = await s.send('Target.createTarget', { url: 'about:blank#' + mark, background: true });
+      for (let i = 0; i < 50; i++) { const pg = ctx.pages().find(x => x.url().endsWith('#' + mark)); if (pg) { await s.detach().catch(() => {}); return pg; } await sleep(100); }
+      // not found (seen on the Mac): never leave that empty tab behind
+      console.log('browser: the background tab did not show up, closing it');
+      await s.send('Target.closeTarget', { targetId: made.targetId }).catch(() => {});
       await s.detach().catch(() => {});
-      for (let i = 0; i < 50; i++) { const pg = ctx.pages().find(x => x.url().endsWith('#' + mark)); if (pg) return pg; await sleep(100); }
     } catch {}
     return ctx.newPage();
   };
