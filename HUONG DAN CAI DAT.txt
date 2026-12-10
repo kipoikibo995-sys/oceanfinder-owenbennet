@@ -5,18 +5,20 @@ WINDOWS
   2. Bam dup vao "START (Windows).bat".
      - Neu Windows hien "Windows protected your PC": bam "More info" > "Run anyway".
      - Neu Windows hoi quyen cai Git: bam "Yes".
-  3. Doi vai phut. Mot cua so Claude se tu mo ra.
+  3. Doi vai phut. Van phong OceanFinder se tu mo trong trinh duyet.
   4. Lan dau: dang nhap tai khoan Claude (can goi Pro hoac Max), bam "Yes" khi duoc hoi co tin thu muc khong.
   5. Go ten niche muon nghien cuu, vi du: gratitude journal for teens
 
 MAC
-  1. Giai nen file zip (bam dup vao file).
-  2. Chuot phai vao "START (Mac).command" > Open > Open (chi lan dau).
-  3. Lam tiep nhu buoc 3-5 o tren.
+  Cach 1 (de nhat): mo Terminal, dan dong nay roi bam Enter:
+     curl -fsSL https://raw.githubusercontent.com/kipoikibo995-sys/oceanfinder-owenbennet/claude/oceanfinder-plugin/install.sh | bash
+  Cach 2: giai nen file zip, chuot phai vao "START (Mac).command" > Open > Open (chi lan dau).
+     Neu macOS khong cho mo: System Settings > Privacy & Security > keo xuong > "Open Anyway".
+  Sau do lam tiep nhu buoc 3-5 o tren.
 
 LAN SAU
   Windows: bam dup bieu tuong "OceanFinder" tren Desktop.
-  Mac: bam dup lai "START (Mac).command".
+  Mac: bam dup "OceanFinder.command" tren Desktop.
 
 BAO CAO duoc luu o: Documents/OceanFinder/<ten niche>/Niche report.html
 Can Google Chrome. Neu bao loi, chup man hinh gui lai.

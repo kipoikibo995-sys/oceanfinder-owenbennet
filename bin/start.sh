@@ -38,6 +38,11 @@ if [ "$APP_SRC" != "$APP" ]; then
     else rm -rf "$APP/$n"; cp -R "$d" "$APP/$n"; fi
   done
 fi
+# macOS: an "OceanFinder" icon on the Desktop to open the office next time (made here, so macOS opens it without asking)
+if [ "$(uname -s)" = Darwin ] && [ -d "$HOME/Desktop" ]; then
+  LNK="$HOME/Desktop/OceanFinder.command"
+  printf '#!/bin/bash\nbash "$HOME/.oceanfinder/app/bin/start.sh"\n' > "$LNK" 2>/dev/null && chmod +x "$LNK" 2>/dev/null || true
+fi
 # friendly progress (the noisy tool output goes to ~/.oceanfinder/setup.log)
 clear; printf "\n  \033[1;33mOCEANFINDER\033[0m - your KDP niche research team is moving in\n\n"
 node "$APP/bin/launch.js" 2>>"$HOME2/setup.log" | while IFS= read -r line; do
