@@ -1,5 +1,5 @@
 // server/index.ts
-import { appendFileSync as appendFileSync3, statSync as statSync25, writeFileSync as writeFileSync24 } from "node:fs";
+import { appendFileSync as appendFileSync4, statSync as statSync25, writeFileSync as writeFileSync24 } from "node:fs";
 import http2 from "node:http";
 import { dirname as dirname19, join as join33, resolve as resolve11 } from "node:path";
 
@@ -4612,7 +4612,7 @@ function loadConfig(env = process.env, argv = process.argv) {
 
 // server/http/bookagency.ts
 import { execFile, spawn } from "node:child_process";
-import { existsSync as existsSync4, mkdirSync as mkdirSync4, readdirSync as readdirSync3, readFileSync as readFileSync7, renameSync as renameSync4, statSync as statSync4, writeFileSync as writeFileSync4 } from "node:fs";
+import { appendFileSync, existsSync as existsSync4, mkdirSync as mkdirSync4, readdirSync as readdirSync3, readFileSync as readFileSync7, renameSync as renameSync4, statSync as statSync4, writeFileSync as writeFileSync4 } from "node:fs";
 import { join as join5 } from "node:path";
 import { homedir as homedir4 } from "node:os";
 
@@ -8010,6 +8010,21 @@ async function handleBookAgency(req, res, path) {
     }
     return sendJson2(res, 200, { size, lines: lines.slice(-40) });
   }
+  if (path === "/api/ba/log" && req.method === "POST") {
+    const b = await readJson(req);
+    const text2 = typeof b?.text === "string" ? b.text.replace(/[\r\n]+/g, " ").slice(0, 500) : "";
+    if (text2) {
+      const d = /* @__PURE__ */ new Date(), pad = (n) => String(n).padStart(2, "0");
+      const dir = join5(process.env.OCEANFINDER_HOME ?? join5(homedir4(), ".oceanfinder"), "logs");
+      try {
+        mkdirSync4(dir, { recursive: true });
+        appendFileSync(join5(dir, `office-${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}.log`), `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())} ${text2}
+`);
+      } catch {
+      }
+    }
+    return sendJson2(res, 200, { ok: true });
+  }
   if (path === "/api/ba/problem" && req.method === "POST") {
     const js = join5(process.env.OCEANFINDER_APP ?? "", "bin", "diagnose.js");
     if (!existsSync4(js)) return sendJson2(res, 404, { error: "not found" });
@@ -10248,7 +10263,7 @@ function handleStatsRoute(req, res, url, stats2, send) {
 }
 
 // server/departments/memory.ts
-import { appendFileSync, existsSync as existsSync7, mkdirSync as mkdirSync5, readFileSync as readFileSync11, writeFileSync as writeFileSync5 } from "node:fs";
+import { appendFileSync as appendFileSync2, existsSync as existsSync7, mkdirSync as mkdirSync5, readFileSync as readFileSync11, writeFileSync as writeFileSync5 } from "node:fs";
 import { join as join10 } from "node:path";
 var MEMORY_FOLDER = "memory";
 var MEMORY_KINDS = ["decisions", "lessons", "launches", "tools", "upcoming"];
@@ -10311,7 +10326,7 @@ var CompanyMemory = class {
     const line2 = `- ${stamp(this.now())} \xB7 ${name}: ${clean3}`;
     try {
       this.ensure();
-      appendFileSync(this.file(kind), `${line2}
+      appendFileSync2(this.file(kind), `${line2}
 `);
     } catch (err) {
       return { ok: false, error: tr("n\xE3o consegui gravar: {0}", [errMsg(err)]) };
@@ -12231,7 +12246,7 @@ import { pipeline } from "node:stream";
 import { createGzip } from "node:zlib";
 
 // server/history/timeline.ts
-import { appendFileSync as appendFileSync2, closeSync as closeSync2, mkdirSync as mkdirSync6, openSync as openSync2, readdirSync as readdirSync8, readSync as readSync2, statSync as statSync9, unlinkSync } from "node:fs";
+import { appendFileSync as appendFileSync3, closeSync as closeSync2, mkdirSync as mkdirSync6, openSync as openSync2, readdirSync as readdirSync8, readSync as readSync2, statSync as statSync9, unlinkSync } from "node:fs";
 import { join as join12 } from "node:path";
 
 // shared/timeline.ts
@@ -12522,7 +12537,7 @@ var TimelineRecorder = class {
 `;
     try {
       mkdirSync6(this.dir, { recursive: true });
-      appendFileSync2(this.file, line2);
+      appendFileSync3(this.file, line2);
     } catch (err) {
       this.failedAt = now;
       this.needKeyframe = true;
@@ -25245,7 +25260,7 @@ function staffLog(text2) {
   const file = join33(config.dataDir, "staff-log.txt");
   try {
     if ((statSync25(file, { throwIfNoEntry: false })?.size ?? 0) > 1e6) writeFileSync24(file, "");
-    appendFileSync3(file, `${(/* @__PURE__ */ new Date()).toLocaleString()} [${process.pid}] ${text2}
+    appendFileSync4(file, `${(/* @__PURE__ */ new Date()).toLocaleString()} [${process.pid}] ${text2}
 `);
   } catch {
   }

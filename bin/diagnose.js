@@ -107,9 +107,11 @@ const clean = s => String(s)
   sec('Setup log (last 60 lines)'); out.push(tail(path.join(HOME, 'setup.log'), 60));
   sec('Office log (last 80 lines)'); out.push(tail(path.join(HOME, 'office.log'), 80));
   sec('Previous office log (last 30 lines)'); out.push(tail(path.join(HOME, 'office.log.1'), 30));
-  const logs = path.join(HOME, 'logs'); let last = '';
-  try { last = fs.readdirSync(logs).filter(f => /\.log$/.test(f)).sort().pop() || ''; } catch {}
-  sec('Team log ' + (last || '(none yet)') + ' (last 60 lines)'); if (last) out.push(tail(path.join(logs, last), 60));
+  const logs = path.join(HOME, 'logs'); let all = [];
+  try { all = fs.readdirSync(logs).filter(f => /\.log$/.test(f)).sort(); } catch {}
+  const office = all.filter(f => /^office-/.test(f)).pop(), team = all.filter(f => /^\d{4}-/.test(f)).pop();
+  sec('Office activity log ' + (office || '(none yet)') + ' (last 200 lines): what was pressed, what the office saw'); if (office) out.push(tail(path.join(logs, office), 200));
+  sec('Team log ' + (team || '(none yet)') + ' (last 120 lines): what the research tools did'); if (team) out.push(tail(path.join(logs, team), 120));
 
   const desk = path.join(os.homedir(), 'Desktop'), dir = fs.existsSync(desk) ? desk : os.homedir();
   const file = path.join(dir, 'OceanFinder-problem-report.txt');
