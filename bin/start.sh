@@ -27,7 +27,7 @@ if ! command -v claude >/dev/null 2>&1; then
 fi
 
 # stop a previous OceanFinder office (so the new version starts fresh)
-pkill -f '[.]book-agency/app/office/dist/server/index.js' 2>/dev/null || true
+pkill -f '[.]oceanfinder/app/office/dist/server/index.js' 2>/dev/null || true
 
 # keep the app in a fixed place (the zip can be deleted afterwards); keep installed tools between updates
 if [ "$APP_SRC" != "$APP" ]; then
