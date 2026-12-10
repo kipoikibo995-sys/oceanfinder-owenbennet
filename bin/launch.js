@@ -80,7 +80,9 @@ const CLEAN_ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) =>
     const child = spawn(process.execPath, [path.join(APP, 'office', 'dist', 'server', 'index.js')], {
       detached: true, stdio: ['ignore', out, out], windowsHide: true, cwd: fs.existsSync(STUDIO) ? STUDIO : os.homedir(), // the reports folder may be on an unplugged drive
       env: { ...CLEAN_ENV, HABBLAUD_PORT: String(PORT), HABBLAUD_LANG: 'en', HABBLAUD_MAIN_NAME: 'Director', HABBLAUD_UPDATE_CHECK: '0',
-        HABBLAUD_PTY: '1', HABBLAUD_CLAUDE_BIN: claudeBin, HABBLAUD_CODEX: '0', HABBLAUD_DATA_DIR: path.join(os.homedir(), '.oceanfinder', 'office-data'), OCEANFINDER_STUDIO: STUDIO, OCEANFINDER_APP: APP },
+        HABBLAUD_PTY: '1', HABBLAUD_CLAUDE_BIN: claudeBin, HABBLAUD_CODEX: '0', HABBLAUD_DATA_DIR: path.join(os.homedir(), '.oceanfinder', 'office-data'),
+        HABBLAUD_USAGE_DIR: path.join(os.homedir(), '.oceanfinder', 'office-data', 'usage'), // written by hooks/usage.ts; same line in office.js
+        OCEANFINDER_STUDIO: STUDIO, OCEANFINDER_APP: APP },
     });
     child.on('error', e => say('Could not start the office: ' + e.message));
     child.unref();
