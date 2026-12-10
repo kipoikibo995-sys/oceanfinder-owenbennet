@@ -50,6 +50,12 @@ try {
     log('ERROR Google Chrome (or Microsoft Edge) is needed: install it, or set OCEANFINDER_CHROME to its path.');
     step('error', 'Please install Google Chrome', 'The research team reads Amazon with Chrome or Edge.'); process.exit(1);
   }
+  if (process.platform !== 'win32') {
+    try {
+      const pre = path.join(OFFICE, 'node_modules', 'node-pty', 'prebuilds');
+      for (const d of fs.existsSync(pre) ? fs.readdirSync(pre) : []) { const h = path.join(pre, d, 'spawn-helper'); if (fs.existsSync(h)) fs.chmodSync(h, 0o755); }
+    } catch {}
+  }
   fs.writeFileSync(READY, JSON.stringify({ at: new Date().toISOString(), root: ROOT, browserOk: true }, null, 2));
   if (conf().chromeProfile) log('CHROME PROFILE ' + conf().chromeProfile);
   log('READY');

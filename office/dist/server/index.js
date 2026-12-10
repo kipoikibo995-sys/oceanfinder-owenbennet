@@ -8010,6 +8010,16 @@ async function handleBookAgency(req, res, path) {
     }
     return sendJson2(res, 200, { size, lines: lines.slice(-40) });
   }
+  if (path === "/api/ba/problem" && req.method === "POST") {
+    const js = join5(process.env.OCEANFINDER_APP ?? "", "bin", "diagnose.js");
+    if (!existsSync4(js)) return sendJson2(res, 404, { error: "not found" });
+    return new Promise((done) => execFile(process.execPath, [js], { timeout: 9e4, windowsHide: true }, (err, out) => {
+      const m = /^report: (.+)$/m.exec(String(out));
+      if (m && !/^ERROR/.test(m[1])) sendJson2(res, 200, { file: m[1].trim() });
+      else sendJson2(res, 500, { error: err ? err.message : String(out).trim().slice(-200) || "no report" });
+      done();
+    }));
+  }
   if (path === "/api/ba/signin" && req.method === "GET") {
     const js = join5(process.env.OCEANFINDER_APP ?? "", "bin", "signin.js");
     if (!existsSync4(js)) return sendJson2(res, 404, { error: "not found" });
