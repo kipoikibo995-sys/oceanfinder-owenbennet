@@ -81,7 +81,8 @@ async function nextPage(page, m, keyword, n, format) {
 async function openFromResults(ctx, page, m, asin) {
   const link = page.locator(`div[data-asin="${asin}"] a:has(h2), div[data-asin="${asin}"] h2 a`).first();
   let tab = null;
-  if (await link.count().catch(() => 0)) {
+  // REUSE (the Mac): no click that opens a new tab; the book opens in a tab the team already has
+  if (!require('./common').REUSE && await link.count().catch(() => 0)) {
     const waiter = ctx.waitForEvent('page', { timeout: 9000 }).catch(() => null);
     const clicked = await H.click(page, link, { modifiers: [process.platform === 'darwin' ? 'Meta' : 'Control'] }).catch(() => false);
     tab = clicked ? await waiter : null;

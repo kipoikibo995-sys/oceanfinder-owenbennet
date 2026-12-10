@@ -126,6 +126,10 @@ const HEADLESS = process.env.OCEANFINDER_HEADLESS === '1';
 // The team's window stays where the customer left it (behind their work, or minimized): the team never pulls it to the
 // front. OCEANFINDER_FRONT=1 brings back the old way (each tab comes forward while it is read).
 const FRONT = process.env.OCEANFINDER_FRONT === '1';
+// macOS puts Chrome in front of everything each time a tab OPENS, background tab or not. So on the Mac the team
+// opens as few tabs as it can: a finished tab is not closed but emptied (about:blank) and the next job takes it
+// over. After the first minute of a run no new tab opens at all. OCEANFINDER_REUSE_TABS=1/0 forces it on/off.
+const REUSE = !FRONT && (process.env.OCEANFINDER_REUSE_TABS ? process.env.OCEANFINDER_REUSE_TABS === '1' : process.platform === 'darwin');
 // ONE Chrome window for the whole team: every teammate works in a tab of its own, at the same time (Amazon in one tab,
 // Pinterest in another, Google Trends in a third…). One window = one profile (a sign-in or a solved robot check serves
 // everybody) and far less memory than a window per teammate. The first teammate starts Chrome, the others join it;
@@ -158,12 +162,34 @@ async function launchShared() {
   const ctx = browser.contexts()[0];
   if (!ctx) { await browser.close().catch(() => {}); return null; }
   await require('./human').install(ctx);
-  const mine = new Set(), own = pg => { mine.add(pg); pg.on('close', () => mine.delete(pg)); return pg; };
+  const mine = new Set(), own = pg => {
+    mine.add(pg); pg.on('close', () => mine.delete(pg));
+    // REUSE: "closing" a tab hands it back empty for the next job instead of closing it
+    if (REUSE && !pg.__reuse) { pg.__reuse = true; pg.close = async () => { mine.delete(pg); await pg.goto('about:blank', { timeout: 15000 }).catch(() => {}); }; }
+    return pg;
+  };
+  // take over an empty tab a teammate left (teammates start in the same second: wait a random moment, mark it, check twice)
+  const claim = async () => {
+    await sleep(Math.random() * 1500);
+    for (const pg of ctx.pages()) {
+      if (pg.url() !== 'about:blank' || mine.has(pg)) continue;
+      const mark = 'of' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+      try {
+        await pg.evaluate(m => { location.hash = m; }, mark);
+        await sleep(300 + Math.random() * 300);
+        if (!pg.url().endsWith('#' + mark)) continue;
+        await sleep(300);
+        if (pg.url().endsWith('#' + mark)) return pg;
+      } catch {}
+    }
+    return null;
+  };
   let blank = started ? ctx.pages().find(pg => pg.url() === 'about:blank') : null; // the tab Chrome opened with: the starter's first tab
   // A new tab opens in the BACKGROUND: the ordinary way brings the team's window in front of whatever the customer is
   // doing, every time. The tab is found again by a mark in its address (teammates open tabs in the same window).
   const quietPage = async () => {
     if (FRONT) return ctx.newPage();
+    if (REUSE) { const free = await claim(); if (free) return free; }
     try {
       const mark = 'of' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
       const s = await browser.newBrowserCDPSession();
@@ -187,6 +213,9 @@ async function launchShared() {
       if (FRONT) {
         for (const pg of [...mine]) await pg.close().catch(() => {});
         if (!ctx.pages().some(pg => !EMPTY.test(pg.url()))) { try { await (await browser.newBrowserCDPSession()).send('Browser.close'); } catch {} }
+      } else if (REUSE) {
+        for (const pg of [...mine]) await pg.close().catch(() => {}); // emptied, kept for the next job
+        try { require('child_process').spawn(process.execPath, [path.join(__dirname, 'reap.js')], { detached: true, stdio: 'ignore', windowsHide: true }).unref(); } catch {}
       } else {
         if (!ctx.pages().some(pg => !mine.has(pg))) await quietPage().catch(() => {});
         for (const pg of [...mine]) await pg.close().catch(() => {});
@@ -259,4 +288,4 @@ async function blocked(page) {
   return /captcha|Robot Check|Enter the characters you see|api-services-support@amazon|Check the box to continue|I am human/i.test(t);
 }
 
-module.exports = { marketReady, isoDate, count, HOME, CONFIG, LOG_DIR, MARKETS, market, readJ, writeJ, say, slug, sleep, jitter, studio, num, toCsv, launch, HEADLESS, FRONT, blocked, browserExe, amazonGate, amazonDone, humanPause, sorry };
+module.exports = { marketReady, isoDate, count, HOME, CONFIG, LOG_DIR, MARKETS, market, readJ, writeJ, say, slug, sleep, jitter, studio, num, toCsv, launch, HEADLESS, FRONT, REUSE, blocked, browserExe, amazonGate, amazonDone, humanPause, sorry };
