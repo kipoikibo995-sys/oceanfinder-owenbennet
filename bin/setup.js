@@ -28,7 +28,7 @@ function findBrowser() {
 const CONFIG = path.join(HOME, 'config.json'), conf = () => { try { return JSON.parse(fs.readFileSync(CONFIG, 'utf8')); } catch { return {}; } };
 { const i = process.argv.indexOf('--chrome-profile'); if (i > 0) { fs.mkdirSync(HOME, { recursive: true }); fs.writeFileSync(CONFIG, JSON.stringify({ ...conf(), chromeProfile: String(process.argv[i + 1] || '').trim() }, null, 2)); log('CHROME PROFILE ' + conf().chromeProfile); process.exit(0); } }
 // node setup.js --own-chrome on|off   may the team open tabs in the customer's everyday Chrome (through Claude in
-// Chrome) to read sites they are signed in to? OFF unless the customer asks: those tabs open over their work.
+// Chrome) to read sites they are signed in to? ON unless the customer turns it off (those tabs open in their own Chrome).
 { const i = process.argv.indexOf('--own-chrome'); if (i > 0) { const on = /^(on|yes|1|true)$/i.test(String(process.argv[i + 1] || '')); fs.mkdirSync(HOME, { recursive: true }); fs.writeFileSync(CONFIG, JSON.stringify({ ...conf(), ownChrome: on }, null, 2)); log('OWN CHROME ' + (on ? 'ON' : 'OFF')); process.exit(0); } }
 try {
   const [maj, min] = process.versions.node.split('.').map(Number);
@@ -61,6 +61,6 @@ try {
   }
   fs.writeFileSync(READY, JSON.stringify({ at: new Date().toISOString(), root: ROOT, browserOk: true }, null, 2));
   if (conf().chromeProfile) log('CHROME PROFILE ' + conf().chromeProfile);
-  if (conf().ownChrome) log('OWN CHROME ON');
+  if (conf().ownChrome !== false) log('OWN CHROME ON'); // on unless the customer turned it off
   log('READY');
 } catch (e) { log('ERROR ' + e.message); step('error', 'Setup could not finish', e.message); process.exit(1); }
