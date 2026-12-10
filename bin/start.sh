@@ -46,10 +46,34 @@ fi
 mac_app() {
   rm -rf "$HOME/Applications/OceanFinder.app" 2>/dev/null
   rm -f "$HOME/Desktop/OceanFinder" "$HOME/Desktop/OceanFinder.command" 2>/dev/null
-  cat > "$HOME/Desktop/OceanFinder office.webloc" <<'PLIST'
+  rm -f "$HOME/Desktop/OceanFinder office.webloc" 2>/dev/null
+  cat > "$HOME/Desktop/OceanFinder.webloc" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict><key>URL</key><string>http://localhost:4849</string></dict></plist>
+PLIST
+  # The office starts by itself each time the customer logs in to the Mac (a LaunchAgent: macOS's own way to start
+  # a program at login), so the Desktop shortcut above always opens a running office and Terminal is only needed
+  # once, for the install. It is NOT loaded now (this script is the one running); macOS loads it at the next login.
+  # To stop it: delete ~/Library/LaunchAgents/com.oceanfinder.office.plist
+  mkdir -p "$HOME/Library/LaunchAgents" || return 0
+  cat > "$HOME/Library/LaunchAgents/com.oceanfinder.office.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>com.oceanfinder.office</string>
+<key>ProgramArguments</key><array><string>/bin/bash</string><string>$HOME/.oceanfinder/app/bin/start.sh</string></array>
+<key>EnvironmentVariables</key><dict>
+<key>OCEANFINDER_NO_BROWSER</key><string>1</string>
+<key>OCEANFINDER_AUTOSTART</key><string>1</string>
+<key>HOME</key><string>$HOME</string>
+<key>PATH</key><string>$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+</dict>
+<key>RunAtLoad</key><true/>
+<key>AbandonProcessGroup</key><true/>
+<key>StandardOutPath</key><string>$HOME/.oceanfinder/autostart.log</string>
+<key>StandardErrorPath</key><string>$HOME/.oceanfinder/autostart.log</string>
+</dict></plist>
 PLIST
   return 0
 }
