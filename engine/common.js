@@ -159,6 +159,8 @@ async function launchShared() {
     if (!(await sharedUp())) return null;
   }
   const browser = await chromium.connectOverCDP(`http://127.0.0.1:${PORT}`);
+  if (process.platform === 'darwin') { try { require('child_process').spawn(process.execPath, [path.join(__dirname, 'frontlog.js')], { detached: true, stdio: 'ignore' }).unref(); } catch {} } // support: what was in front, when
+  if (started) console.log('browser: started the team\'s Chrome window' + (REUSE ? ' (tabs are reused)' : ''));
   const ctx = browser.contexts()[0];
   if (!ctx) { await browser.close().catch(() => {}); return null; }
   await require('./human').install(ctx);
@@ -189,7 +191,7 @@ async function launchShared() {
   // doing, every time. The tab is found again by a mark in its address (teammates open tabs in the same window).
   const quietPage = async () => {
     if (FRONT) return ctx.newPage();
-    if (REUSE) { const free = await claim(); if (free) return free; }
+    if (REUSE) { const free = await claim(); if (free) { console.log('browser: took over an empty tab'); return free; } console.log('browser: no empty tab, opening a new one'); }
     try {
       const mark = 'of' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
       const s = await browser.newBrowserCDPSession();

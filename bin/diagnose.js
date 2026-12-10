@@ -119,6 +119,7 @@ const clean = s => String(s)
   try { all = fs.readdirSync(logs).filter(f => /\.log$/.test(f)).sort(); } catch {}
   const office = all.filter(f => /^office-/.test(f)).pop(), team = all.filter(f => /^\d{4}-/.test(f)).pop();
   sec('Office activity log ' + (office || '(none yet)') + ' (last 200 lines): what was pressed, what the office saw'); if (office) out.push(tail(path.join(logs, office), 200));
+  { const fr = all.filter(f => /^front-/.test(f)).sort().pop(); if (fr) { sec('Front log ' + fr + ' (last 150 lines): which program was in front, and when a tab opened in the team window'); out.push(tail(path.join(logs, fr), 150)); } }
   sec('Team log ' + (team || '(none yet)') + ' (last 120 lines): what the research tools did'); if (team) out.push(tail(path.join(logs, team), 120));
 
   const desk = path.join(os.homedir(), 'Desktop'), dir = fs.existsSync(desk) ? desk : os.homedir();
