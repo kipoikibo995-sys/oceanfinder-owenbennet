@@ -123,6 +123,9 @@ function takeProfile() {
 // The window is VISIBLE by default: the customer watches the team work (and can solve a robot check on the spot),
 // and sites trust a real window more than a hidden one. OCEANFINDER_HEADLESS=1 hides it.
 const HEADLESS = process.env.OCEANFINDER_HEADLESS === '1';
+// The team's window stays where the customer left it (behind their work, or minimized): the team never pulls it to the
+// front. OCEANFINDER_FRONT=1 brings back the old way (each tab comes forward while it is read).
+const FRONT = process.env.OCEANFINDER_FRONT === '1';
 // ONE Chrome window for the whole team: every teammate works in a tab of its own, at the same time (Amazon in one tab,
 // Pinterest in another, Google Trends in a third…). One window = one profile (a sign-in or a solved robot check serves
 // everybody) and far less memory than a window per teammate. The first teammate starts Chrome, the others join it;
@@ -154,10 +157,23 @@ async function launchShared() {
   await require('./human').install(ctx);
   const mine = new Set(), own = pg => { mine.add(pg); pg.on('close', () => mine.delete(pg)); return pg; };
   let blank = started ? ctx.pages().find(pg => pg.url() === 'about:blank') : null; // the tab Chrome opened with: the starter's first tab
+  // A new tab opens in the BACKGROUND: the ordinary way brings the team's window in front of whatever the customer is
+  // doing, every time. The tab is found again by a mark in its address (teammates open tabs in the same window).
+  const quietPage = async () => {
+    if (FRONT) return ctx.newPage();
+    try {
+      const mark = 'of' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+      const s = await browser.newBrowserCDPSession();
+      await s.send('Target.createTarget', { url: 'about:blank#' + mark, background: true });
+      await s.detach().catch(() => {});
+      for (let i = 0; i < 50; i++) { const pg = ctx.pages().find(x => x.url().endsWith('#' + mark)); if (pg) return pg; await sleep(100); }
+    } catch {}
+    return ctx.newPage();
+  };
   return {
     shared: true, own,
     pages: () => [...mine],
-    newPage: async () => { if (blank && !blank.isClosed()) { const b = blank; blank = null; return own(b); } return own(await ctx.newPage()); },
+    newPage: async () => { if (blank && !blank.isClosed()) { const b = blank; blank = null; return own(b); } return own(await quietPage()); },
     waitForEvent: (n, o) => ctx.waitForEvent(n, o), // a new tab is NOT ours until the caller has checked it (own)
     addCookies: c => ctx.addCookies(c), addInitScript: f => ctx.addInitScript(f), on: () => {},
     close: async () => {
@@ -231,4 +247,4 @@ async function blocked(page) {
   return /captcha|Robot Check|Enter the characters you see|api-services-support@amazon|Check the box to continue|I am human/i.test(t);
 }
 
-module.exports = { marketReady, isoDate, count, HOME, CONFIG, LOG_DIR, MARKETS, market, readJ, writeJ, say, slug, sleep, jitter, studio, num, toCsv, launch, HEADLESS, blocked, browserExe, amazonGate, amazonDone, humanPause, sorry };
+module.exports = { marketReady, isoDate, count, HOME, CONFIG, LOG_DIR, MARKETS, market, readJ, writeJ, say, slug, sleep, jitter, studio, num, toCsv, launch, HEADLESS, FRONT, blocked, browserExe, amazonGate, amazonDone, humanPause, sorry };

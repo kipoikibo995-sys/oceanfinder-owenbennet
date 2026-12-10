@@ -90,7 +90,7 @@ async function openFromResults(ctx, page, m, asin) {
   }
   if (!tab) { tab = await ctx.newPage(); await tab.goto(`https://${m.domain}/dp/${asin}`, { waitUntil: 'domcontentloaded', timeout: 60000 }); }
   else await tab.waitForLoadState('domcontentloaded', { timeout: 60000 }).catch(() => {});
-  await tab.bringToFront().catch(() => {});
+  if (require('./common').FRONT) await tab.bringToFront().catch(() => {}); // never pull the team's window over the customer's work
   return tab;
 }
 

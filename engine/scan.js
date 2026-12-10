@@ -108,7 +108,7 @@ async function main() {
         indie: /independently published|createspace|kindle direct/i.test(d.publisher) || !d.publisher,
       });
     } catch (e) { b.error = e.message.split('\n')[0]; }
-    finally { if (tab) await tab.close().catch(() => {}); await page.bringToFront().catch(() => {}); }
+    finally { if (tab) await tab.close().catch(() => {}); if (require('./common').FRONT) await page.bringToFront().catch(() => {}); }
   };
   try {
     for (let n = 1; n <= pages; n++) {
