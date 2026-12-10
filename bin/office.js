@@ -24,6 +24,7 @@ const CLEAN_ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) =>
       detached: true, stdio: 'ignore', windowsHide: true,
       env: { ...CLEAN_ENV, PORT: String(PORT), HABBLAUD_PORT: String(PORT), HABBLAUD_LANG: 'en', HABBLAUD_MAIN_NAME: process.env.OCEANFINDER_DIRECTOR || 'Director', HABBLAUD_UPDATE_CHECK: '0', HABBLAUD_CODEX: '0', HABBLAUD_PTY: '1',
         HABBLAUD_DATA_DIR: path.join(os.homedir(), '.oceanfinder', 'office-data'),
+        HABBLAUD_USAGE_DIR: path.join(os.homedir(), '.oceanfinder', 'office-data', 'usage'), // written by hooks/usage.ts in each Claude session
         OCEANFINDER_STUDIO: require('./studio').current().path, OCEANFINDER_APP: path.resolve(__dirname, '..') },
     });
     child.unref();
