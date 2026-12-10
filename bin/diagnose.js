@@ -55,6 +55,14 @@ const clean = s => String(s)
   line('plugins', sh('claude', ['plugin', 'list'], 25000).split(/\r?\n/).filter(l => /oceanfinder|book-agency|error|no plugins/i.test(l)).join(' | ') || '(oceanfinder not in the list)');
   const cache = path.join(os.homedir(), '.claude', 'plugins', 'cache', 'oceanfinder', 'oceanfinder');
   try { line('plugin cache versions', fs.readdirSync(cache).join(', ')); } catch { line('plugin cache', 'NOT THERE: the plugin is not installed in Claude'); }
+  try { // is the copy Claude works from the same as the app? (an update that never reached Claude explains "the fix did not work")
+    const crypto = require('crypto'), sum = f => { try { return crypto.createHash('md5').update(fs.readFileSync(f)).digest('hex').slice(0, 8); } catch { return 'missing'; } };
+    for (const v of fs.readdirSync(cache)) for (const f of ['commands/oceanfinder.md', 'agents/trend-scout.md', 'hooks/hooks.json', 'hooks/usage.ts']) {
+      const a = sum(path.join(APP, f)), c = sum(path.join(cache, v, f));
+      line(`  Claude's copy ${v} · ${f}`, a === c ? `same as the app (${a})` : `DIFFERENT: app ${a}, Claude's copy ${c}`);
+    }
+  } catch {}
+  try { const u = path.join(os.homedir(), '.oceanfinder', 'office-data', 'usage'); line('usage files', fs.readdirSync(u).map(f => `${f} (${Math.round((Date.now() - fs.statSync(path.join(u, f)).mtimeMs) / 60000)} min old)`).join(', ') || 'none yet'); } catch { line('usage files', 'none yet (written after the Director\'s first answer)'); }
   try { // flags only: never the account or its tokens
     const j = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.claude.json'), 'utf8'));
     line('claude first-run screens finished (hasCompletedOnboarding)', String(j.hasCompletedOnboarding));
