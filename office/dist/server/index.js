@@ -20272,6 +20272,36 @@ var PtyManager = class {
       pty.clients.add(res);
     });
   }
+  /**
+   * OceanFinder: the customer pressed "Yes, trust it" in the office. Claude's trust question is a two-line menu whose
+   * highlighted line differs between versions ("No, exit" comes first when the folder pre-approves tools), so a bare
+   * Enter can answer No. Read the screen, move the highlight to the Yes line, then confirm. Returns false when the
+   * screen is not that question (nothing is typed then).
+   */
+  trustYes(id) {
+    const pty = this.running(id);
+    return new Promise((resolve12) => pty.screen.write("", () => {
+      const rows = pty.screen.serialize().replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, "").replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").replace(/\x1b[()][0-9A-B]/g, "").split(/\r?\n/).map((l) => l.replace(/\s+/g, ""));
+      const opt = (re) => {
+        for (let i = rows.length - 1; i >= 0; i--) if (re.test(rows[i])) return i;
+        return -1;
+      };
+      const yes = opt(/^[❯>›]?(\d[.)])?Yes\b/i), no = opt(/^[❯>›]?(\d[.)])?No\b/i);
+      if (yes < 0 || no < 0 || Math.abs(yes - no) > 3 || !rows.some((l) => /trust/i.test(l))) return resolve12({ ok: false });
+      const on = (i) => /^[❯>›]/.test(rows[i]);
+      const moved = on(yes) ? 0 : on(no) ? yes - no : NaN;
+      if (Number.isNaN(moved)) return resolve12({ ok: false });
+      const key = moved > 0 ? "\x1B[B" : "\x1B[A";
+      for (let k = 0; k < Math.abs(moved); k++) pty.proc.write(key);
+      setTimeout(() => {
+        try {
+          pty.proc.write("\r");
+        } catch {
+        }
+        resolve12({ ok: true, moved });
+      }, 250);
+    }));
+  }
   input(id, data) {
     if (typeof data !== "string" || data.length > 64 * 1024) throw new PtyError(400, tr("entrada inv\xE1lida"));
     this.running(id).proc.write(data);
@@ -20578,6 +20608,7 @@ function createPtyRoutes(ptys2) {
     }
     if (method !== "POST") return notAllowed(res, "POST");
     const body = await readJson(req);
+    if (act === "trust") return sendJson2(res, 200, await ptys2.trustYes(id));
     if (act === "input") ptys2.input(id, body?.data);
     else if (act === "resize") ptys2.resize(id, body?.cols, body?.rows);
     else if (act === "close") ptys2.close(id);
