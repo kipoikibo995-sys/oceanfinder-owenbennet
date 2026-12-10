@@ -16046,10 +16046,6 @@ var Office = class {
         this.baBriefUntil = now + 3e4;
       }
     }
-    if (directorBusy && !this.baSeen.size) {
-      for (const [role] of TEAM) this.baSeen.set(role, now);
-      this.baBriefUntil = now + 3e4;
-    }
     const briefing = now < this.baBriefUntil;
     const TITLE = briefing ? "Briefing in the Kitchen" : "At the desk \u2014 ready for the next job";
     const lastJob = Math.max(0, ...this.baSeen.values());
