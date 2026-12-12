@@ -12,22 +12,28 @@ index f68e306..f107697 100644
      <meta property="og:type" content="website" />
      <meta property="og:site_name" content="KoJi" />
 diff --git a/client/public/assets/brand/apple-touch-icon.png b/client/public/assets/brand/apple-touch-icon.png
-index f3c0cca..aa9be39 100644
+index f3c0cca..dd4b396 100644
 Binary files a/client/public/assets/brand/apple-touch-icon.png and b/client/public/assets/brand/apple-touch-icon.png differ
 diff --git a/client/public/assets/brand/favicon-16.png b/client/public/assets/brand/favicon-16.png
-index a965be4..2e2d000 100644
+index a965be4..7301e02 100644
 Binary files a/client/public/assets/brand/favicon-16.png and b/client/public/assets/brand/favicon-16.png differ
 diff --git a/client/public/assets/brand/favicon-32.png b/client/public/assets/brand/favicon-32.png
-index 9527cd6..db60848 100644
+index 9527cd6..ef496b4 100644
 Binary files a/client/public/assets/brand/favicon-32.png and b/client/public/assets/brand/favicon-32.png differ
 diff --git a/client/public/assets/brand/icon-192.png b/client/public/assets/brand/icon-192.png
-index 6fba553..4698121 100644
+index 6fba553..3378572 100644
 Binary files a/client/public/assets/brand/icon-192.png and b/client/public/assets/brand/icon-192.png differ
 diff --git a/client/public/assets/brand/icon-512.png b/client/public/assets/brand/icon-512.png
-index c91ac98..b30bf64 100644
+index c91ac98..4f95845 100644
 Binary files a/client/public/assets/brand/icon-512.png and b/client/public/assets/brand/icon-512.png differ
+diff --git a/client/public/assets/brand/logo-mark.png b/client/public/assets/brand/logo-mark.png
+index 9527cd6..ef496b4 100644
+Binary files a/client/public/assets/brand/logo-mark.png and b/client/public/assets/brand/logo-mark.png differ
+diff --git a/client/public/assets/brand/logo-mark@4x.png b/client/public/assets/brand/logo-mark@4x.png
+index ad4a60e..11d6c4b 100644
+Binary files a/client/public/assets/brand/logo-mark@4x.png and b/client/public/assets/brand/logo-mark@4x.png differ
 diff --git a/client/public/assets/og-image.png b/client/public/assets/og-image.png
-index 43950f1..c150b72 100644
+index 43950f1..9047ad9 100644
 Binary files a/client/public/assets/og-image.png and b/client/public/assets/og-image.png differ
 diff --git a/client/src/art/character/appearance.ts b/client/src/art/character/appearance.ts
 index a81ce2e..e8dbcc2 100644
