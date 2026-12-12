@@ -1,0 +1,37 @@
+OCEANFINDER - HOW TO INSTALL (you do this once)
+
+YOU NEED
+  - A Claude account with a Pro or Max plan (your AI team works with your own Claude plan).
+  - Google Chrome.
+  - Windows 10 or 11, or a Mac. An internet connection.
+
+WINDOWS
+  1. Unzip the file you downloaded (right-click > Extract All).
+  2. Double-click "START (Windows).bat".
+     - If Windows shows "Windows protected your PC": click "More info" > "Run anyway".
+     - If Windows asks for permission to install Git: click "Yes".
+  3. Wait a few minutes. The OceanFinder office opens by itself in your browser.
+  4. The first time: sign in to your Claude account, and click "Yes" when you are asked if you trust the folder.
+  5. Mia, your guide, shows you around. Then type a niche keyword, for example: gratitude journal for teens
+
+MAC
+  Way 1 (easiest): open Terminal, paste this line and press Enter:
+     curl -fsSL https://raw.githubusercontent.com/kipoikibo995-sys/oceanfinder-owenbennet/claude/oceanfinder-plugin/install.sh | bash
+  Way 2: unzip the file, right-click "START (Mac).command" > Open > Open (only the first time).
+     If macOS does not let you open it: System Settings > Privacy & Security > scroll down > "Open Anyway".
+  Then go on with steps 3 to 5 above.
+
+NEXT TIME
+  Windows: double-click the "OceanFinder" icon on your Desktop.
+  Mac: double-click "OceanFinder" on your Desktop. The office starts by itself each time you log in to your Mac.
+       If the page does not open: open Terminal, paste this line and press Enter:  bash ~/.oceanfinder/app/bin/start.sh
+
+YOUR REPORTS are saved in: Documents/OceanFinder/<niche name>/Niche report.html
+A full research takes about 15 to 25 minutes. You can leave the office open and come back.
+
+SOMETHING WRONG?
+  Press the "Problem?" button at the top of the office. It makes a report you can send to support.
+  On a Mac you can also open Terminal and run:  bash ~/.oceanfinder/app/bin/report.sh
+
+Sales and income numbers in the reports are estimates from Amazon's sales ranks, not Amazon's own numbers.
+OceanFinder is an independent tool. It is not affiliated with or endorsed by Amazon. KDP is a trademark of Amazon.com, Inc.
