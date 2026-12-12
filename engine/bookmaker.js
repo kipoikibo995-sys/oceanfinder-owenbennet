@@ -4,9 +4,15 @@
 // The customer looks at the preview, changes what they like and presses Download themselves.
 //   node bookmaker.js "<project>"            build the link and open it
 //   node bookmaker.js "<project>" --no-open  build the link only
+//   node bookmaker.js --left                 how many of the included books are left
+// OceanFinder includes 3 books. A book is one kind of book for one niche: opening it again after a change is free.
 // book.json: { "kind": "logbook|journal|puzzle|coloring|workbook|activity", "title": "...", "author": "...", ...options of that kind }
 const fs = require('fs'), path = require('path'), { spawn } = require('child_process');
-const { readJ, say } = require('./common');
+const { readJ, writeJ, say, HOME } = require('./common');
+
+const LIMIT = 3, USED = path.join(HOME, 'books.json');
+const used = () => { const u = readJ(USED, []); return Array.isArray(u) ? u : []; };
+if (process.argv.includes('--left')) { say('book', `LEFT ${Math.max(0, LIMIT - used().length)} of ${LIMIT}`); process.exit(0); }
 
 const SITE = (process.env.OCEANFINDER_BOOKMAKERS_URL || 'https://oceanfindergit.kojilaunch.com').replace(/\/+$/, '');
 const EVERY = ['title', 'subtitle', 'author', 'year', 'about', 'alsoBy', 'howTo', 'trim'];
@@ -31,6 +37,10 @@ const kind = KINDS[spec.kind];
 if (!kind) fail(`"kind" must be one of: ${Object.keys(KINDS).join(', ')}`);
 if (!String(spec.title || '').trim()) fail('"title" is missing');
 for (const k of kind.need) if (spec[k] == null || spec[k] === '' || (Array.isArray(spec[k]) && !spec[k].length)) fail(`"${k}" is missing for a ${kind.name}`);
+
+// the included books: a new niche or a new kind takes one; the same book again does not
+const key = path.resolve(project).toLowerCase() + '|' + spec.kind, books = used(), isNew = !books.some(b => b.key === key);
+if (isNew && books.length >= LIMIT) { say('book', `LIMIT all ${LIMIT} included books are used (${books.map(b => '"' + b.title + '"').join(', ')}). Nothing was opened.`); process.exit(3); }
 
 const warnings = [], q = [];
 const allowed = new Set([...EVERY, ...kind.keys]);
@@ -60,6 +70,8 @@ fs.writeFileSync(page, `<!doctype html><meta charset="utf-8"><title>Opening the 
 <script>location.replace(document.getElementById('go').href);</script></body>\n`);
 fs.writeFileSync(path.join(project, 'book-link.txt'), url + '\n');
 
+if (isNew) { books.push({ key, kind: spec.kind, title: String(spec.title).slice(0, 120), at: new Date().toISOString() }); try { fs.mkdirSync(HOME, { recursive: true }); writeJ(USED, books); } catch (e) { say('book', 'WARNING could not save the book count: ' + e.message); } }
+say('book', `USED ${books.length} of ${LIMIT} included books${isNew ? '' : ' (this book was already counted)'}`);
 for (const w of warnings) say('book', 'WARNING ' + w);
 say('book', `LINK ${url}`);
 if (noOpen) { say('book', `DONE ${kind.name} · not opened`); process.exit(0); }

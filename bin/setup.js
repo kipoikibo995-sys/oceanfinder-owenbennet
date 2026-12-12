@@ -62,6 +62,7 @@ try {
   fs.writeFileSync(READY, JSON.stringify({ at: new Date().toISOString(), root: ROOT, browserOk: true }, null, 2));
   if (conf().chromeProfile) log('CHROME PROFILE ' + conf().chromeProfile);
   { const n = String(conf().customerName || '').replace(/[\u0000-\u001f"<>`\\]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 40); if (n) log('CUSTOMER NAME ' + n); } // asked once by the guide in the office
+  { let n = 0; try { const u = JSON.parse(fs.readFileSync(path.join(HOME, 'books.json'), 'utf8')); n = Array.isArray(u) ? u.length : 0; } catch {} log('BOOKS LEFT ' + Math.max(0, 3 - n) + ' of 3'); } // the Book Maker's included books (engine/bookmaker.js)
   if (conf().ownChrome !== false) log('OWN CHROME ON'); // on unless the customer turned it off
   log('READY');
 } catch (e) { log('ERROR ' + e.message); step('error', 'Setup could not finish', e.message); process.exit(1); }
