@@ -4,15 +4,36 @@
 // The customer looks at the preview, changes what they like and presses Download themselves.
 //   node bookmaker.js "<project>"            build the link and open it
 //   node bookmaker.js "<project>" --no-open  build the link only
-//   node bookmaker.js --left                 how many of the included books are left
-// OceanFinder includes 3 books. A book is one kind of book for one niche: opening it again after a change is free.
+//   node bookmaker.js --left                 how many books are left
+//   node bookmaker.js --key "<upgrade key>"   turn on an upgrade: Pro (20 books) or Unlimited
+// OceanFinder includes 3 books; the Pro upgrade makes it 20, the Unlimited upgrade removes the limit.
+// A book is one kind of book for one niche: opening it again after a change is free.
 // book.json: { "kind": "logbook|journal|puzzle|coloring|workbook|activity", "title": "...", "author": "...", ...options of that kind }
-const fs = require('fs'), path = require('path'), { spawn } = require('child_process');
+const fs = require('fs'), path = require('path'), crypto = require('crypto'), { spawn } = require('child_process');
 const { readJ, writeJ, say, HOME } = require('./common');
 
-const LIMIT = 3, USED = path.join(HOME, 'books.json');
+const USED = path.join(HOME, 'books.json'), LICENSE = path.join(HOME, 'license.json');
 const used = () => { const u = readJ(USED, []); return Array.isArray(u) ? u : []; };
-if (process.argv.includes('--left')) { say('book', `LEFT ${Math.max(0, LIMIT - used().length)} of ${LIMIT}`); process.exit(0); }
+// Upgrade keys: one per plan, shown on that upgrade's download page. Only the SHA-256 of each key is kept here.
+const PLANS = {
+  '293704a5e22d50e0dee9f95ad6d404e8b8a73f127465be53ae635d39925eb025': { name: 'Pro', limit: 20 },
+  '77bcf46f633442fa284f9a5d9ab68cc283ed0789250754c148bdcc543a947df8': { name: 'Unlimited', limit: Infinity },
+};
+const planOfKey = k => PLANS[crypto.createHash('sha256').update(String(k || '').toUpperCase().replace(/[^A-Z0-9]/g, '')).digest('hex')];
+const keys = () => { const l = readJ(LICENSE, {}); return Array.isArray(l && l.keys) ? l.keys : []; };
+const plan = () => keys().map(planOfKey).filter(Boolean).reduce((a, b) => b.limit > a.limit ? b : a, { name: '', limit: 3 });
+const PLAN = plan(), LIMIT = PLAN.limit, BOOKS = PLAN.name ? `books (${PLAN.name})` : 'included books';
+const left = () => LIMIT === Infinity ? 'LEFT unlimited (Unlimited)' : `LEFT ${Math.max(0, LIMIT - used().length)} of ${LIMIT}${PLAN.name ? ' (' + PLAN.name + ')' : ''}`;
+if (process.argv.includes('--left')) { say('book', left()); process.exit(0); }
+if (process.argv.includes('--key')) {
+  const k = String(process.argv[process.argv.indexOf('--key') + 1] || '').trim(), p = planOfKey(k);
+  if (!p) { say('book', 'KEY ERROR this is not a valid upgrade key. Copy it again from your upgrade download page, with every letter and number.'); process.exit(1); }
+  const all = keys(); if (!all.some(x => planOfKey(x) === p)) all.push(k.toUpperCase());
+  try { fs.mkdirSync(HOME, { recursive: true }); writeJ(LICENSE, { keys: all }); } catch (e) { say('book', 'KEY ERROR could not save the key: ' + e.message); process.exit(1); }
+  const now = plan(), n = used().length;
+  say('book', `KEY OK ${p.name} is on${now !== p ? ' (you already have ' + now.name + ', which is higher)' : ''}: ${now.limit === Infinity ? 'no limit on books' : now.limit + ' books, ' + Math.max(0, now.limit - n) + ' left'}`);
+  process.exit(0);
+}
 
 const SITE = (process.env.OCEANFINDER_BOOKMAKERS_URL || 'https://oceanfindergit.kojilaunch.com').replace(/\/+$/, '');
 const EVERY = ['title', 'subtitle', 'author', 'year', 'about', 'alsoBy', 'howTo', 'trim'];
@@ -40,7 +61,7 @@ for (const k of kind.need) if (spec[k] == null || spec[k] === '' || (Array.isArr
 
 // the included books: a new niche or a new kind takes one; the same book again does not
 const key = path.resolve(project).toLowerCase() + '|' + spec.kind, books = used(), isNew = !books.some(b => b.key === key);
-if (isNew && books.length >= LIMIT) { say('book', `LIMIT all ${LIMIT} included books are used (${books.map(b => '"' + b.title + '"').join(', ')}). Nothing was opened.`); process.exit(3); }
+if (isNew && books.length >= LIMIT) { say('book', `LIMIT all ${LIMIT} ${BOOKS} are used (${books.map(b => '"' + b.title + '"').join(', ')}). Nothing was opened.`); process.exit(3); }
 
 const warnings = [], q = [];
 const allowed = new Set([...EVERY, ...kind.keys]);
@@ -71,7 +92,7 @@ fs.writeFileSync(page, `<!doctype html><meta charset="utf-8"><title>Opening the 
 fs.writeFileSync(path.join(project, 'book-link.txt'), url + '\n');
 
 if (isNew) { books.push({ key, kind: spec.kind, title: String(spec.title).slice(0, 120), at: new Date().toISOString() }); try { fs.mkdirSync(HOME, { recursive: true }); writeJ(USED, books); } catch (e) { say('book', 'WARNING could not save the book count: ' + e.message); } }
-say('book', `USED ${books.length} of ${LIMIT} included books${isNew ? '' : ' (this book was already counted)'}`);
+say('book', (LIMIT === Infinity ? `USED ${books.length} books (Unlimited: no limit)` : `USED ${books.length} of ${LIMIT} ${BOOKS}`) + (isNew ? '' : ' (this book was already counted)'));
 for (const w of warnings) say('book', 'WARNING ' + w);
 say('book', `LINK ${url}`);
 if (noOpen) { say('book', `DONE ${kind.name} · not opened`); process.exit(0); }
