@@ -7762,6 +7762,22 @@ function saveCustomerName(v) {
   writeFileSync4(NAME_FILE(), JSON.stringify(c, null, 2));
   return name;
 }
+function installId() {
+  const f = join5(dirname5(NAME_FILE()), "install-id");
+  try {
+    const v2 = readFileSync7(f, "utf8").trim();
+    if (v2) return v2;
+  } catch {
+  }
+  const v = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  try {
+    mkdirSync4(dirname5(f), { recursive: true });
+    writeFileSync4(f, v);
+  } catch {
+    return "none";
+  }
+  return v;
+}
 async function askMember(b) {
   const name = typeof b.name === "string" ? b.name : "";
   const job = MEMBERS[name];
@@ -8059,7 +8075,7 @@ async function handleBookAgency(req, res, path) {
       done();
     }));
   }
-  if (path === "/api/ba/name" && req.method === "GET") return sendJson2(res, 200, { name: customerName() });
+  if (path === "/api/ba/name" && req.method === "GET") return sendJson2(res, 200, { name: customerName(), install: installId() });
   if (path === "/api/ba/name" && req.method === "POST") {
     const b = await readJson(req);
     try {

@@ -3470,10 +3470,10 @@ index 0000000..6aee25a
 +}
 diff --git a/client/src/ui/ba-tour.ts b/client/src/ui/ba-tour.ts
 new file mode 100644
-index 0000000..d16639d
+index 0000000..dccce12
 --- /dev/null
 +++ b/client/src/ui/ba-tour.ts
-@@ -0,0 +1,121 @@
+@@ -0,0 +1,138 @@
 +// OceanFinder: the first time the office opens, a teammate (Mia, the guide) walks the customer through the steps:
 +// connect Claude → sign in to sites (optional) → start a research → watch the team → the Director → the reports.
 +// Shown once (localStorage), and again any time with the "Guide" button in the top bar.
@@ -3582,6 +3582,23 @@ index 0000000..d16639d
 +
 +/** First visit only, and only once no other first-run window (reports folder, Claude sign-in) is in the way. */
 +export function firstRunTour(ctx: UiContext): void {
++  void freshInstall().then((reloading) => { if (!reloading) waitAndStart(ctx); });
++}
++
++/** A new install (reset + reinstall), or the address ends in ?reset=1: forget what this browser kept, then load again. */
++async function freshInstall(): Promise<boolean> {
++  try {
++    const want = new URLSearchParams(location.search).has('reset');
++    const j = (await (await fetch('/api/ba/name')).json()) as { install?: string };
++    const id = j.install && j.install !== 'none' ? j.install : '', had = localStorage.getItem('ba.install');
++    if (!want && (!id || !had || had === id)) { if (id && !had) localStorage.setItem('ba.install', id); return false; }
++    olog(`guide: browser memory cleared (${want ? 'reset asked' : 'new install'})`);
++    localStorage.clear(); if (id) localStorage.setItem('ba.install', id);
++    location.replace(location.pathname); return true;
++  } catch { return false; }
++}
++
++function waitAndStart(ctx: UiContext): void {
 +  try { if (localStorage.getItem(KEY) === '1') return; } catch { return; }
 +  let tries = 0;
 +  const t = window.setInterval(() => {
@@ -5331,10 +5348,10 @@ index f369bec..4f9a71f 100644
          history: deps.terminal ? deps.sessions : undefined,
 diff --git a/server/http/bookagency.ts b/server/http/bookagency.ts
 new file mode 100644
-index 0000000..053d91f
+index 0000000..9a697da
 --- /dev/null
 +++ b/server/http/bookagency.ts
-@@ -0,0 +1,384 @@
+@@ -0,0 +1,394 @@
 +// OceanFinder routes (local only):
 +//   GET  /api/ba/projects            the customer's niche researches, with their stage and score
 +//   GET  /api/ba/history             a past conversation with the Director
@@ -5481,6 +5498,16 @@ index 0000000..053d91f
 +  if (name) c.customerName = name; else delete c.customerName;
 +  mkdirSync(dirname(NAME_FILE()), { recursive: true }); writeFileSync(NAME_FILE(), JSON.stringify(c, null, 2));
 +  return name;
++}
++
++// One id per install (a file in ~/.oceanfinder): after a reset and reinstall the id is new, and the office page
++// forgets what the browser kept from the old install (guide seen, window sizes), so it starts from the first screen.
++function installId(): string {
++  const f = join(dirname(NAME_FILE()), 'install-id');
++  try { const v = readFileSync(f, 'utf8').trim(); if (v) return v; } catch { /* first run */ }
++  const v = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
++  try { mkdirSync(dirname(f), { recursive: true }); writeFileSync(f, v); } catch { /* read-only: the id changes each start, harmless */ return 'none'; }
++  return v;
 +}
 +
 +async function askMember(b: Record<string, unknown>): Promise<{ text?: string; error?: string }> {
@@ -5687,7 +5714,7 @@ index 0000000..053d91f
 +      done();
 +    }));
 +  }
-+  if (path === '/api/ba/name' && req.method === 'GET') return sendJson(res, 200, { name: customerName() });
++  if (path === '/api/ba/name' && req.method === 'GET') return sendJson(res, 200, { name: customerName(), install: installId() });
 +  if (path === '/api/ba/name' && req.method === 'POST') { const b = (await readJson(req)) as { name?: unknown }; try { return sendJson(res, 200, { ok: true, name: saveCustomerName(b?.name) }); } catch (e) { return sendJson(res, 500, { error: (e as Error).message }); } }
 +  if (path === '/api/ba/signin' && req.method === 'GET') {
 +    const js = join(process.env.OCEANFINDER_APP ?? '', 'bin', 'signin.js');
