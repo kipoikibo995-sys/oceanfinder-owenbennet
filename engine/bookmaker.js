@@ -1,0 +1,68 @@
+#!/usr/bin/env node
+// Book Maker: turns <project>/book.json (what the Book Maker teammate decided) into a link that opens the
+// Book Makers web page with the book already filled in, and opens it in the customer's browser.
+// The customer looks at the preview, changes what they like and presses Download themselves.
+//   node bookmaker.js "<project>"            build the link and open it
+//   node bookmaker.js "<project>" --no-open  build the link only
+// book.json: { "kind": "logbook|journal|puzzle|coloring|workbook|activity", "title": "...", "author": "...", ...options of that kind }
+const fs = require('fs'), path = require('path'), { spawn } = require('child_process');
+const { readJ, say } = require('./common');
+
+const SITE = (process.env.OCEANFINDER_BOOKMAKERS_URL || 'https://oceanfindergit.kojilaunch.com').replace(/\/+$/, '');
+const EVERY = ['title', 'subtitle', 'author', 'year', 'about', 'alsoBy', 'howTo', 'trim'];
+// the options each page reads from its address (README of the Book Makers, "Open a book already filled in")
+const KINDS = {
+  logbook: { name: 'log book', keys: ['preset', 'fields', 'columns', 'pages', 'rows'], need: ['columns'] },
+  journal: { name: 'journal or planner', keys: ['preset', 'style', 'prompts', 'spacing', 'weekStart', 'dateLine', 'pages'], need: ['style'] },
+  puzzle: { name: 'puzzle book', keys: ['type', 'difficulty', 'count', 'lists', 'seed'], need: ['type'] },
+  coloring: { name: 'coloring book', keys: ['source', 'level', 'count', 'sides', 'border', 'numbers', 'seed'], need: ['source'] },
+  workbook: { name: 'kids workbook', keys: ['type', 'size', 'each', 'case', 'upto', 'words', 'level', 'count', 'answers', 'seed'], need: ['type'] },
+  activity: { name: 'kids activity book', keys: ['activities', 'level', 'count', 'lists', 'answers', 'seed'], need: [] },
+};
+const LIST = { fields: ';', columns: ';', prompts: ';', lists: ';', alsoBy: ';', about: '|', howTo: '|', words: ', ', activities: ',' };
+const MAX = 12000; // longer addresses are refused by the site's host
+
+const fail = m => { say('book', 'ERROR ' + m); process.exit(1); };
+const project = process.argv[2], noOpen = process.argv.includes('--no-open');
+if (!project || !fs.existsSync(project)) fail('give the project folder');
+const spec = readJ(path.join(project, 'book.json'), null);
+if (!spec) fail('book.json is missing or is not valid JSON');
+const kind = KINDS[spec.kind];
+if (!kind) fail(`"kind" must be one of: ${Object.keys(KINDS).join(', ')}`);
+if (!String(spec.title || '').trim()) fail('"title" is missing');
+for (const k of kind.need) if (spec[k] == null || spec[k] === '' || (Array.isArray(spec[k]) && !spec[k].length)) fail(`"${k}" is missing for a ${kind.name}`);
+
+const warnings = [], q = [];
+const allowed = new Set([...EVERY, ...kind.keys]);
+for (const [k, v0] of Object.entries(spec)) {
+  if (k === 'kind' || v0 == null || v0 === '') continue;
+  if (!allowed.has(k)) { warnings.push(`"${k}" is not an option of a ${kind.name}: left out`); continue; }
+  let v = v0;
+  if (Array.isArray(v)) {
+    const sep = LIST[k] || ';';
+    v = v.map(s => String(s).trim()).filter(Boolean);
+    // the separator inside one item would split it in two on the page
+    if (sep.trim() === ';' || sep.trim() === '|') v = v.map(s => s.split(sep.trim()).join(sep.trim() === ';' ? ',' : '/'));
+    v = v.join(sep);
+  } else if (typeof v === 'boolean') v = v ? '1' : '0';
+  q.push(encodeURIComponent(k) + '=' + encodeURIComponent(String(v).trim()));
+}
+if (!spec.author) warnings.push('no author name: the copyright line will have no name');
+const url = `${SITE}/${spec.kind}/index.html?${q.join('&')}`;
+if (url.length > MAX) fail(`the book is too long for a link (${url.length} characters, ${MAX} at most): use fewer or shorter word lists; the customer can add the rest on the page`);
+
+// A small page in the project that sends the browser on: a link with "&" in it cannot be handed to Windows directly.
+const page = path.join(project, 'Open book maker.html');
+const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
+fs.writeFileSync(page, `<!doctype html><meta charset="utf-8"><title>Opening the book maker…</title>
+<body style="font:16px system-ui;margin:40px"><p>Opening the book maker for <b>${esc(spec.title)}</b>…</p>
+<p><a id="go" href="${esc(url)}">Click here if it does not open</a></p>
+<script>location.replace(document.getElementById('go').href);</script></body>\n`);
+fs.writeFileSync(path.join(project, 'book-link.txt'), url + '\n');
+
+for (const w of warnings) say('book', 'WARNING ' + w);
+say('book', `LINK ${url}`);
+if (noOpen) { say('book', `DONE ${kind.name} · not opened`); process.exit(0); }
+const cmd = process.platform === 'win32' ? ['cmd', ['/c', 'start', '', page]] : process.platform === 'darwin' ? ['open', [page]] : ['xdg-open', [page]];
+try { spawn(cmd[0], cmd[1], { detached: true, stdio: 'ignore' }).unref(); say('book', `DONE ${kind.name} · opened in the browser`); }
+catch (e) { say('book', `DONE ${kind.name} · could not open the browser (${e.message}): give the customer the link`); }

@@ -61,6 +61,7 @@ try {
   }
   fs.writeFileSync(READY, JSON.stringify({ at: new Date().toISOString(), root: ROOT, browserOk: true }, null, 2));
   if (conf().chromeProfile) log('CHROME PROFILE ' + conf().chromeProfile);
+  { const n = String(conf().customerName || '').replace(/[\u0000-\u001f"<>`\\]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 40); if (n) log('CUSTOMER NAME ' + n); } // asked once by the guide in the office
   if (conf().ownChrome !== false) log('OWN CHROME ON'); // on unless the customer turned it off
   log('READY');
 } catch (e) { log('ERROR ' + e.message); step('error', 'Setup could not finish', e.message); process.exit(1); }
