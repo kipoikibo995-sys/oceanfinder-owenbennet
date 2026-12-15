@@ -20427,7 +20427,9 @@ var PtyManager = class {
     else env.CLAUDE_CONFIG_DIR = account.dir;
     let proc;
     try {
-      const args = p.login ? ["auth", "login", "--claudeai"] : p.resume ? ["--resume", p.resume] : p.prompt ? [p.prompt] : [];
+      const ofModel = (env.OCEANFINDER_MODEL || "sonnet").trim();
+      const ofArgs = ofModel && ofModel !== "default" ? ["--model", ofModel] : [];
+      const args = p.login ? ["auth", "login", "--claudeai"] : p.resume ? [...ofArgs, "--resume", p.resume] : p.prompt ? [...ofArgs, p.prompt] : ofArgs;
       proc = spawn4(this.opts.claudeBin, args, { cwd, cols, rows, env });
     } catch (err) {
       throw new PtyError(500, tr("n\xE3o consegui abrir o Claude Code: {0}", [errMsg(err)]));
