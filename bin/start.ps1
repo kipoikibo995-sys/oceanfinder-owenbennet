@@ -178,8 +178,9 @@ try {
     foreach ($dir in @([Environment]::GetFolderPath('Desktop'), $startMenu)) {
       if (-not $dir -or -not (Test-Path $dir)) { continue }
       $lnk = $wsh.CreateShortcut((Join-Path $dir 'OceanFinder.lnk'))
-      $lnk.TargetPath = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
-      $lnk.Arguments = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + (Join-Path $App 'bin\start.ps1') + '"'
+      # conhost --headless runs PowerShell with no console window at all (also when Windows Terminal is the default terminal)
+      $lnk.TargetPath = Join-Path $env:WINDIR 'System32\conhost.exe'
+      $lnk.Arguments = '--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + (Join-Path $App 'bin\start.ps1') + '"'
       $lnk.WorkingDirectory = $App
       $lnk.IconLocation = (Join-Path $App '.claude-plugin\icon.ico') + ',0'
       $lnk.Description = 'OceanFinder — your AI KDP research team'
