@@ -17,7 +17,7 @@ const LOG_DIR = path.join(HOME, 'logs');
     const d0 = now(), day = `${d0.getFullYear()}-${pad(d0.getMonth() + 1)}-${pad(d0.getDate())}`, file = path.join(LOG_DIR, day + '.log');
     const name = path.basename(require.main.filename, '.js'), t0 = Date.now(), id = process.pid;
     const put = line => { try { fs.appendFileSync(file, `${pad(now().getHours())}:${pad(now().getMinutes())}:${pad(now().getSeconds())} [${name} ${id}] ${String(line).slice(0, 600)}\n`); } catch {} };
-    put('START ' + process.argv.slice(2).map(a => (/\s/.test(a) ? JSON.stringify(a) : a)).join(' '));
+    put('START ' + process.argv.slice(2).map(a => (/\s/.test(a) ? JSON.stringify(a) : a)).join(' ').replace(/\bOF(PRO|UNL)-[A-Z0-9-]+/gi, 'OF$1-<key>'));
     for (const k of ['log', 'error', 'warn']) {
       const orig = console[k].bind(console);
       console[k] = (...a) => { orig(...a); for (const l of a.map(String).join(' ').split('\n').slice(0, 40)) if (l.trim()) put((k === 'log' ? '' : k.toUpperCase() + ' ') + l); };

@@ -8065,6 +8065,18 @@ async function handleBookAgency(req, res, path) {
     }
     return sendJson2(res, 200, { ok: true });
   }
+  if (path === "/api/ba/key" && req.method === "POST") {
+    const b = await readJson(req);
+    const key = typeof b?.key === "string" ? b.key.trim().slice(0, 80) : "";
+    const js = join5(process.env.OCEANFINDER_APP ?? "", "engine", "bookmaker.js");
+    if (!/^OF(PRO|UNL)-[A-Z0-9-]+$/i.test(key) || !existsSync4(js)) return sendJson2(res, 200, { ok: false, text: "That key did not work. Copy it again from your upgrade download page, with every letter and number." });
+    return new Promise((done) => execFile(process.execPath, [js, "--key", key], { timeout: 3e4, windowsHide: true }, (err, out) => {
+      const m = /^book: KEY OK (.+)$/m.exec(String(out));
+      if (m) sendJson2(res, 200, { ok: true, text: "\u2705 **" + m[1].replace(/ is on/, " is on.**").replace(/:\s*/, " You now have ") + "." });
+      else sendJson2(res, 200, { ok: false, text: "That key did not work. Copy it again from your upgrade download page, with every letter and number. Still stuck? Press the **Problem?** button at the top." });
+      done();
+    }));
+  }
   if (path === "/api/ba/problem" && req.method === "POST") {
     const js = join5(process.env.OCEANFINDER_APP ?? "", "bin", "diagnose.js");
     if (!existsSync4(js)) return sendJson2(res, 404, { error: "not found" });
@@ -11421,7 +11433,7 @@ var MIME = {
   ".txt": "text/plain; charset=utf-8"
 };
 var HASHED_DIR = "/bundle/";
-var IMMUTABLE = "public, max-age=31536000, immutable";
+var IMMUTABLE = "no-cache"; // OceanFinder edits bundle files in place: the browser must ask again (ETag) so an update shows up
 var REVALIDATE = "no-cache";
 function fileStat(p) {
   try {

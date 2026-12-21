@@ -23,7 +23,7 @@ const plain = s => s.replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, '').replace(/\x
 const user = os.userInfo().username;
 const clean = s => String(s)
   .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '<email>')
-  .replace(/sk-ant-[A-Za-z0-9_-]+/g, '<key>').replace(/\b(gh[pousr]_[A-Za-z0-9]{20,}|[A-Za-z0-9_-]{60,})\b/g, '<long value>')
+  .replace(/sk-ant-[A-Za-z0-9_-]+/g, '<key>').replace(/\bOF(PRO|UNL)-[A-Z0-9-]+/gi, '<upgrade key>').replace(/\b(gh[pousr]_[A-Za-z0-9]{20,}|[A-Za-z0-9_-]{60,})\b/g, '<long value>')
   .split(os.homedir()).join('~').split(os.homedir().replace(/\\/g, '/')).join('~')
   .replace(new RegExp(`([\\\\/])${user.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([\\\\/])`, 'g'), '$1<user>$2');
 
