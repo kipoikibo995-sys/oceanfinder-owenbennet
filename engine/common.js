@@ -128,7 +128,7 @@ const HEADLESS = process.env.OCEANFINDER_HEADLESS === '1';
 const FRONT = process.env.OCEANFINDER_FRONT === '1';
 // macOS puts Chrome in front of everything each time a tab OPENS, background tab or not. So on the Mac the team
 // opens as few tabs as it can: a finished tab is not closed but emptied (about:blank) and the next job takes it
-// over. After the first minute of a run no new tab opens at all. OCEANFINDER_REUSE_TABS=1/0 forces it on/off.
+// over. A new tab opens only when no empty one is left. OCEANFINDER_REUSE_TABS=1/0 forces it on/off.
 const REUSE = !FRONT && (process.env.OCEANFINDER_REUSE_TABS ? process.env.OCEANFINDER_REUSE_TABS === '1' : process.platform === 'darwin');
 // ONE Chrome window for the whole team: every teammate works in a tab of its own, at the same time (Amazon in one tab,
 // Pinterest in another, Google Trends in a third…). One window = one profile (a sign-in or a solved robot check serves
@@ -149,8 +149,9 @@ async function launchShared() {
       fs.mkdirSync(dir, { recursive: true });
       const flags = [`--remote-debugging-port=${PORT}`, `--user-data-dir=${dir}`, '--no-first-run', '--no-default-browser-check', '--lang=en-US', '--window-size=1400,950',
         '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows', 'about:blank',
-        // REUSE (the Mac): the window starts with all the empty tabs a run needs, so no tab has to be opened later
-        ...(REUSE ? Array(11).fill('about:blank') : [])];
+        // The window starts with ONE tab and a tab is added only when a teammate needs it, so the customer sees the team
+        // arrive one by one (12 empty tabs at once looked like a fault). OCEANFINDER_SPARE_TABS=11 brings the old way back.
+        ...(REUSE ? Array(Math.max(0, Math.min(20, +process.env.OCEANFINDER_SPARE_TABS || 0))).fill('about:blank') : [])];
       // macOS: "open -g" starts the team's Chrome BEHIND the customer's work (starting the program directly puts it in front)
       const app = process.platform === 'darwin' && !FRONT ? (exe.match(/^(.*\.app)\/Contents\/MacOS\//) || [])[1] : null;
       const cp = require('child_process');
