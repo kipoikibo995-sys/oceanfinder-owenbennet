@@ -20378,21 +20378,39 @@ var PtyManager = class {
   /**
    * OceanFinder: what a Claude window that has no session yet is showing. "trust" = the trust question, "setup" = a
    * first-time screen or any other question that waits for a key (text style, sign-in method, notes), "" = nothing
-   * the office recognises (Claude may simply be starting). Only reads the screen: nothing is typed.
+   * the office recognises (Claude may simply be starting). "text" is what the screen says, without the drawings, for
+   * the card in the chat. Only reads the screen: nothing is typed.
    */
   waiting(id) {
     const pty = this.running(id);
     return new Promise((resolve12) => pty.screen.write("", () => {
-      const rows = pty.screen.serialize().replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, "").replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").replace(/\x1b[()][0-9A-B]/g, "").split(/\r?\n/).map((l) => l.replace(/\s+/g, ""));
+      const lines = pty.screen.serialize().replace(/\x1b\[(\d*)C/g, (m, n) => " ".repeat(+n || 1)).replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, "").replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").replace(/\x1b[()][0-9A-B]/g, "").split(/\r?\n/);
+      const rows = lines.map((l) => l.replace(/\s+/g, ""));
       const opt = (re) => {
         for (let i = rows.length - 1; i >= 0; i--) if (re.test(rows[i])) return i;
         return -1;
       };
+      const text = lines.map((l) => l.replace(/\s+/g, " ").trim()).filter((l) => {
+        const letters = (l.match(/[A-Za-z]/g) || []).length;
+        return letters >= 3 && letters / l.length > 0.4 && !/^\d+\s/.test(l);
+      }).filter((l, i, a) => l !== a[i - 1]).slice(-12).join("\n").slice(0, 900);
       const yes = opt(/^[❯>›]?(\d[.)])?Yes\b/i), no = opt(/^[❯>›]?(\d[.)])?No\b/i);
-      if (yes >= 0 && no >= 0 && Math.abs(yes - no) <= 3 && rows.some((l) => /trust/i.test(l))) return resolve12({ kind: "trust" });
-      if (rows.some((l) => /(enter|return)to(continue|confirm|select)|pressenter|Choosethetextstyle|Selectloginmethod|Let[’']sgetstarted/i.test(l))) return resolve12({ kind: "setup" });
-      resolve12({ kind: "" });
+      if (yes >= 0 && no >= 0 && Math.abs(yes - no) <= 3 && rows.some((l) => /trust/i.test(l))) return resolve12({ kind: "trust", text });
+      if (rows.some((l) => /(enter|return)to(continue|confirm|select)|pressenter|Choosethetextstyle|Selectloginmethod|Let[’']sgetstarted/i.test(l))) return resolve12({ kind: "setup", text });
+      resolve12({ kind: "", text });
     }));
+  }
+  /**
+   * OceanFinder: the customer pressed "Continue" on the first-time card in the chat. Press Enter in Claude's window,
+   * but only while it still shows the very screen the card showed ("seen"): never on the trust question (that one has
+   * its own card with its own Yes), never on a screen the customer has not read.
+   */
+  continueSetup(id, seen) {
+    return this.waiting(id).then((w) => {
+      if (w.kind !== "setup" || typeof seen !== "string" || w.text !== seen) return { ok: false, kind: w.kind };
+      this.running(id).proc.write("\r");
+      return { ok: true };
+    });
   }
   input(id, data) {
     if (typeof data !== "string" || data.length > 64 * 1024) throw new PtyError(400, tr("entrada inv\xE1lida"));
@@ -20705,6 +20723,7 @@ function createPtyRoutes(ptys2) {
     const body = await readJson(req);
     if (act === "trust") return sendJson2(res, 200, await ptys2.trustYes(id));
     if (act === "waiting") return sendJson2(res, 200, await ptys2.waiting(id));
+    if (act === "continue") return sendJson2(res, 200, await ptys2.continueSetup(id, body?.seen));
     if (act === "input") ptys2.input(id, body?.data);
     else if (act === "resize") ptys2.resize(id, body?.cols, body?.rows);
     else if (act === "close") ptys2.close(id);
