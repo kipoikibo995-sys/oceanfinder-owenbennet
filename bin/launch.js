@@ -35,10 +35,24 @@ const CLEAN_ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) =>
   // 1) plugin
   // the 4 plugin commands take 10-15 s: only when this version isn't in Claude's plugin cache yet
   const VER = require(path.join(APP, '.claude-plugin', 'plugin.json')).version;
-  if (!fs.existsSync(path.join(os.homedir(), '.claude', 'plugins', 'cache', 'oceanfinder', 'oceanfinder', VER))) {
-    step(32, 'Connecting your research team', 'Adding OceanFinder to Claude');
+  const added = () => fs.existsSync(path.join(os.homedir(), '.claude', 'plugins', 'cache', 'oceanfinder', 'oceanfinder', VER));
+  const addPlugin = () => {
     run(['plugin', 'marketplace', 'add', APP]); run(['plugin', 'marketplace', 'update', 'oceanfinder']);
     run(['plugin', 'install', 'oceanfinder@oceanfinder']); run(['plugin', 'update', 'oceanfinder@oceanfinder']);
+  };
+  if (!added()) {
+    step(32, 'Connecting your research team', 'Adding OceanFinder to Claude');
+    addPlugin();
+    // an older Claude Code refuses a folder as the plugin source ("Invalid marketplace source format") and has no
+    // sign-in command the office can use: bring Claude up to date once, then add the plugin again
+    if (!added()) {
+      step(36, 'Updating Claude', 'Your Claude Code is an older version. One time, about a minute');
+      const u = spawnSync(quote(CLAUDE), ['update'], { encoding: 'utf8', shell: process.platform === 'win32', windowsHide: true, timeout: 300000 });
+      say('claude update: ' + (String(u.stdout || u.stderr || '').trim().split('\n').pop() || (u.error ? u.error.message : 'done')));
+      step(40, 'Connecting your research team', 'Adding OceanFinder to Claude');
+      addPlugin();
+      if (!added()) say('OceanFinder could not be added to Claude. Open a terminal, run "claude update", then start OceanFinder again.');
+    }
   }
   // Claude works from its OWN copy of the plugin (the cache folder of this version), made when the plugin was first
   // added: an update of the app with the same version number never reached it (new team rules, the usage reader...).

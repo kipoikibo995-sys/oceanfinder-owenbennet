@@ -20375,6 +20375,25 @@ var PtyManager = class {
       }, 250);
     }));
   }
+  /**
+   * OceanFinder: what a Claude window that has no session yet is showing. "trust" = the trust question, "setup" = a
+   * first-time screen or any other question that waits for a key (text style, sign-in method, notes), "" = nothing
+   * the office recognises (Claude may simply be starting). Only reads the screen: nothing is typed.
+   */
+  waiting(id) {
+    const pty = this.running(id);
+    return new Promise((resolve12) => pty.screen.write("", () => {
+      const rows = pty.screen.serialize().replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, "").replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").replace(/\x1b[()][0-9A-B]/g, "").split(/\r?\n/).map((l) => l.replace(/\s+/g, ""));
+      const opt = (re) => {
+        for (let i = rows.length - 1; i >= 0; i--) if (re.test(rows[i])) return i;
+        return -1;
+      };
+      const yes = opt(/^[❯>›]?(\d[.)])?Yes\b/i), no = opt(/^[❯>›]?(\d[.)])?No\b/i);
+      if (yes >= 0 && no >= 0 && Math.abs(yes - no) <= 3 && rows.some((l) => /trust/i.test(l))) return resolve12({ kind: "trust" });
+      if (rows.some((l) => /(enter|return)to(continue|confirm|select)|pressenter|Choosethetextstyle|Selectloginmethod|Let[’']sgetstarted/i.test(l))) return resolve12({ kind: "setup" });
+      resolve12({ kind: "" });
+    }));
+  }
   input(id, data) {
     if (typeof data !== "string" || data.length > 64 * 1024) throw new PtyError(400, tr("entrada inv\xE1lida"));
     this.running(id).proc.write(data);
@@ -20450,6 +20469,7 @@ var PtyManager = class {
     const info = { id, pid: proc.pid, cwd, account: account.id, agentId: `${account.id}:${proc.pid}`, startedAt: this.now() };
     if (p.resume) info.resumed = p.resume;
     if (p.from) info.fromAgent = p.from;
+    if (p.login) info.login = true;
     const pty = { info, proc, screen: this.createScreen(cols, rows), clients: /* @__PURE__ */ new Set(), pending: /* @__PURE__ */ new Map() };
     this.ptys.set(id, pty);
     proc.onData((data) => {
@@ -20684,6 +20704,7 @@ function createPtyRoutes(ptys2) {
     if (method !== "POST") return notAllowed(res, "POST");
     const body = await readJson(req);
     if (act === "trust") return sendJson2(res, 200, await ptys2.trustYes(id));
+    if (act === "waiting") return sendJson2(res, 200, await ptys2.waiting(id));
     if (act === "input") ptys2.input(id, body?.data);
     else if (act === "resize") ptys2.resize(id, body?.cols, body?.rows);
     else if (act === "close") ptys2.close(id);
