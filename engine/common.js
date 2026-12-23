@@ -296,4 +296,25 @@ async function blocked(page) {
   return /captcha|Robot Check|Enter the characters you see|api-services-support@amazon|Check the box to continue|I am human/i.test(t);
 }
 
-module.exports = { marketReady, isoDate, count, HOME, CONFIG, LOG_DIR, MARKETS, market, readJ, writeJ, say, slug, sleep, jitter, studio, num, toCsv, launch, HEADLESS, FRONT, REUSE, blocked, browserExe, amazonGate, amazonDone, humanPause, sorry };
+// A robot check is the ONE moment the team's window may come in front of the customer's work: only they can solve it.
+// Tab forward, window out of the taskbar, then (Windows) the window itself: Windows does not let a background program
+// take the front by asking Chrome, so the window is found by a mark in its title and raised with the system's own call.
+async function toFront(page) {
+  try {
+    await page.bringToFront();
+    const s = await page.context().newCDPSession(page);
+    const { windowId, bounds } = await s.send('Browser.getWindowForTarget');
+    if (bounds && bounds.windowState === 'minimized') await s.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'normal' } });
+    await s.detach().catch(() => {});
+    if (process.platform !== 'win32') return;
+    const mark = 'OceanFinder ' + Date.now().toString(36), old = await page.title().catch(() => '');
+    await page.evaluate(t => { document.title = t; }, mark + ' - ' + old).catch(() => {});
+    await new Promise(r => setTimeout(r, 600));
+    const ps = `Add-Type 'using System;using System.Runtime.InteropServices;public class OFW{[DllImport("user32.dll")]public static extern bool SetForegroundWindow(IntPtr h);[DllImport("user32.dll")]public static extern bool ShowWindow(IntPtr h,int c);[DllImport("user32.dll")]public static extern bool IsIconic(IntPtr h);[DllImport("user32.dll")]public static extern void keybd_event(byte k,byte s,uint f,UIntPtr e);}';` +
+      `$p=Get-Process|Where-Object{$_.MainWindowTitle -like '${mark}*'}|Select-Object -First 1;if($p){$h=$p.MainWindowHandle;if([OFW]::IsIconic($h)){[void][OFW]::ShowWindow($h,9)};[OFW]::keybd_event(0x87,0,0,[UIntPtr]::Zero);[OFW]::keybd_event(0x87,0,2,[UIntPtr]::Zero);[void][OFW]::SetForegroundWindow($h)}`;
+    await new Promise(r => require('child_process').execFile('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps], { windowsHide: true, timeout: 15000 }, () => r()));
+    await page.evaluate(t => { document.title = t; }, old).catch(() => {});
+  } catch (e) { /* the window stays where it is: the customer can still click it in the taskbar */ }
+}
+
+module.exports = { toFront, marketReady, isoDate, count, HOME, CONFIG, LOG_DIR, MARKETS, market, readJ, writeJ, say, slug, sleep, jitter, studio, num, toCsv, launch, HEADLESS, FRONT, REUSE, blocked, browserExe, amazonGate, amazonDone, humanPause, sorry };

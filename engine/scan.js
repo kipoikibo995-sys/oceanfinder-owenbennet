@@ -4,7 +4,7 @@
 //   node scan.js "<project>" --pages 3       override the number of result pages
 // Prints "scan: ..." progress lines and ends with "scan: DONE <n> books" or "scan: ERROR ...".
 const path = require('path');
-const { market, marketReady, isoDate, count, readJ, writeJ, say, jitter, num, toCsv, launch, HEADLESS, blocked, amazonGate, amazonDone, humanPause, sorry } = require('./common');
+const { market, marketReady, isoDate, count, readJ, writeJ, say, jitter, num, toCsv, launch, HEADLESS, blocked, toFront, amazonGate, amazonDone, humanPause, sorry } = require('./common');
 const H = require('./human'), A = require('./amazon');
 const S = m => say('scan', m);
 
@@ -65,7 +65,7 @@ async function main() {
   const pi = rest.indexOf('--pages');
   const pages = Math.max(1, Math.min(10, pi >= 0 ? +rest[pi + 1] || 1 : (p.pages || 1)));
   const details = !rest.includes('--no-details') && p.details !== false;
-  const maxDetails = p.maxDetails || 48;
+  const maxDetails = p.maxDetails || (pages === 1 ? 20 : 48); // Quick (1 page) reads 20 book pages: enough for a score, fewer visits to Amazon
 
   S(`searching "${p.keyword}" on ${m.domain} (${pages} page${pages > 1 ? 's' : ''}, ${p.format || 'books'})`);
   await amazonGate('scan');
@@ -90,7 +90,8 @@ async function main() {
       refused = 0;
       if (await blocked(tab)) {
         if (HEADLESS) { S('robot check on a book page: stopping details here (search data is kept)'); stopDetails = true; return; }
-        S('WAITING Amazon shows a robot check in the open window: solve it there (waiting up to 5 minutes)');
+        await toFront(tab);
+        S('WAITING Amazon shows a robot check in the window that just came to the front: solve it there (waiting up to 5 minutes)');
         let ok = false; for (let i = 0; i < 150 && !ok; i++) { await tab.waitForTimeout(2000); ok = !(await blocked(tab)); }
         if (!ok) { S('robot check not solved: stopping details here (search data is kept)'); stopDetails = true; return; }
       }
@@ -117,7 +118,8 @@ async function main() {
       if (await blocked(page)) {
         // window hidden: nobody can solve it. Window visible: wait for the customer to solve it right there, then go on.
         if (HEADLESS) throw new Error('Amazon showed a robot check. Run again without OCEANFINDER_HEADLESS=1 and solve it in the window that opens: the scan continues by itself.');
-        S('WAITING Amazon shows a robot check in the open window: solve it there (waiting up to 5 minutes)');
+        await toFront(page);
+        S('WAITING Amazon shows a robot check in the window that just came to the front: solve it there (waiting up to 5 minutes)');
         let ok = false;
         for (let i = 0; i < 150 && !ok; i++) { await page.waitForTimeout(2000); ok = !(await blocked(page)); }
         if (!ok) throw new Error('the robot check was not solved in 5 minutes. Start again and solve it in the window that opens.');
