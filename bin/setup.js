@@ -59,6 +59,27 @@ try {
       for (const d of fs.existsSync(pre) ? fs.readdirSync(pre) : []) { const h = path.join(pre, d, 'spawn-helper'); if (fs.existsSync(h)) fs.chmodSync(h, 0o755); }
     } catch {}
   }
+  // Can the team save in the reports folder from here? On some Windows computers a program may read Documents but not save
+  // in it (ransomware protection, an antivirus), and it depends on who started the program: the office may save there while
+  // the team's tools, started by Claude, read a whole niche and then lose it. The Director runs this file first, in the same
+  // place the tools run, so the test is made here. Blocked → the reports move to a folder that works and the office is told
+  // (it starts the research again there, see /api/ba/studio/moved).
+  {
+    const studio = require('./studio'), cur = studio.current().path;
+    let t = studio.canSave(cur);
+    for (let i = 0; !t.ok && i < 2; i++) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 700); t = studio.canSave(cur); } // a folder can be busy for a moment
+    if (!t.ok) {
+      const to = studio.safe(cur);
+      if (to) {
+        log(`REPORTS FOLDER MOVED ${to}`);
+        log(`(this computer does not let the team save in ${cur}: ${t.error})`);
+        const port = process.env.HABBLAUD_PORT || process.env.OCEANFINDER_OFFICE_PORT || '4849';
+        try {
+          require('child_process').execFileSync(process.execPath, ['-e', `fetch('http://127.0.0.1:${port}/api/ba/studio/moved',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({from:process.argv[1],to:process.argv[2]}),signal:AbortSignal.timeout(4000)}).catch(()=>{})`, cur, to], { timeout: 8000, stdio: 'ignore', windowsHide: true });
+        } catch {}
+      } else log(`WARN the team cannot save in the reports folder ${cur} (${t.error}): choose another folder in the office`);
+    }
+  }
   fs.writeFileSync(READY, JSON.stringify({ at: new Date().toISOString(), root: ROOT, browserOk: true }, null, 2));
   if (conf().chromeProfile) log('CHROME PROFILE ' + conf().chromeProfile);
   { const n = String(conf().customerName || '').replace(/[\u0000-\u001f"<>`\\]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 40); if (n) log('CUSTOMER NAME ' + n); } // asked once by the guide in the office

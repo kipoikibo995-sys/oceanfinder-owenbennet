@@ -5,6 +5,24 @@ const HOME = process.env.OCEANFINDER_HOME || path.join(os.homedir(), '.oceanfind
 const CONFIG = path.join(HOME, 'config.json');
 const DEFAULT_STUDIO = path.join(os.homedir(), 'Documents', 'OceanFinder');
 
+// The reports folder can have been moved by setup, because this computer would not let the team save in the old one
+// (bin/setup.js, bin/studio.js). A Claude window that was opened in the old folder still hands out paths inside it:
+// they mean the same place in the new folder. Done first, so every tool and the activity log see the real folder.
+(function movedStudio() {
+  try {
+    const m = JSON.parse(fs.readFileSync(CONFIG, 'utf8')).moved;
+    if (!m || !m.from || !m.to) return;
+    const low = s => (process.platform === 'win32' ? s.toLowerCase() : s), from = path.resolve(m.from);
+    const fix = p => {
+      if (typeof p !== 'string' || !path.isAbsolute(p)) return p;
+      const a = path.resolve(p);
+      return low(a) === low(from) || low(a).startsWith(low(from) + path.sep) ? path.join(m.to, a.slice(from.length)) : p;
+    };
+    process.argv = process.argv.map((a, i) => (i < 2 ? a : fix(a)));
+    if (process.env.OCEANFINDER_STUDIO) process.env.OCEANFINDER_STUDIO = fix(process.env.OCEANFINDER_STUDIO);
+  } catch {}
+})();
+
 // Activity log: every engine command (what was run, what it printed, how it ended, how long it took) goes to
 // ~/.oceanfinder/logs/YYYY-MM-DD.log, so a research that went wrong can be checked afterwards. Kept 30 days.
 // OCEANFINDER_LOG=0 turns it off. Logging must never break a command: every step is best effort.

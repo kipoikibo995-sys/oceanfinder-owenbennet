@@ -7,7 +7,7 @@ const { spawn, execFileSync, spawnSync } = require('child_process');
 const APP = path.resolve(__dirname, '..');
 const CLAUDE = process.env.OCEANFINDER_CLAUDE || 'claude';
 const studio = require('./studio');
-const STUDIO = studio.current().path; // chosen by the customer in the office on first run (default Documents/OceanFinder)
+let STUDIO = studio.current().path; // chosen by the customer in the office on first run (default Documents/OceanFinder)
 const PORT = +(process.env.OCEANFINDER_OFFICE_PORT || 4849), URL = `http://localhost:${PORT}`;
 const say = m => console.log('  ' + m);
 // progress for the setup window: "@@ <percent>|<title>|<detail>" ("@@ done|..." / "@@ error|..." at the end)
@@ -67,6 +67,7 @@ const CLEAN_ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) =>
   // 2) tools (research engine + office terminal; no browser download: the customer's own Chrome or Edge is used)
   const r = spawnSync(process.execPath, [path.join(APP, 'bin', 'setup.js')], { stdio: 'inherit', windowsHide: true });
   if (r.status !== 0) { step('error', 'Setup could not finish', 'See the details below'); process.exit(1); }
+  STUDIO = studio.current().path; // setup moves the reports folder when this computer does not let the team save in it
 
   // 3) studio folder, pre-approved permissions for the team's own commands
   // the office only watches a Claude folder that already has projects/ + sessions/ (fresh machines don't yet)

@@ -7961,9 +7961,26 @@ function useFolder(folder) {
     });
   });
 }
+var movedNote;
+function studioMoved(b) {
+  let m;
+  try {
+    m = JSON.parse(readFileSync7(join5(homedir4(), ".oceanfinder", "config.json"), "utf8")).moved;
+  } catch {
+  }
+  if (!m || typeof b?.to !== "string" || m.to !== b.to || !existsSync4(m.to)) return { error: "no move" };
+  if (process.env.OCEANFINDER_STUDIO !== m.to) {
+    console.log(`[habblaud] Reports folder moved: this computer does not let the team save in ${m.from}. Now ${m.to}.`);
+    process.env.OCEANFINDER_STUDIO = m.to;
+    chosen = true;
+    movedNote = { from: String(m.from), to: m.to, at: Date.now(), taken: false };
+  }
+  return { ok: true };
+}
+var movedFresh = () => !!movedNote && !movedNote.taken && Date.now() - movedNote.at < 3e5;
 var SLUG = /^[^/\\.][^/\\]*$/;
 async function handleBookAgency(req, res, path) {
-  if (path === "/api/ba/projects" && req.method === "GET") return sendJson2(res, 200, { studio: STUDIO(), opened: OPENED, projects: projects() });
+  if (path === "/api/ba/projects" && req.method === "GET") return sendJson2(res, 200, { studio: STUDIO(), opened: OPENED, projects: projects(), moved: movedFresh() });
   if (path === "/api/ba/history" && req.method === "GET") {
     const want = new URL(req.url ?? "", "http://x").searchParams.get("session") ?? "latest";
     if (want !== "latest" && !/^[0-9a-f-]{36}$/i.test(want)) return sendJson2(res, 400, { error: "bad session" });
@@ -8003,6 +8020,16 @@ async function handleBookAgency(req, res, path) {
   if (path === "/api/ba/studio/pick" && req.method === "POST") {
     await readJson(req);
     return sendJson2(res, 200, await pickFolder(STUDIO()));
+  }
+  if (path === "/api/ba/studio/moved" && req.method === "POST") {
+    const r = studioMoved(await readJson(req));
+    return sendJson2(res, r.error ? 400 : 200, r);
+  }
+  if (path === "/api/ba/studio/moved/take" && req.method === "POST") {
+    await readJson(req);
+    const m = movedFresh() ? movedNote : void 0;
+    if (m) m.taken = true;
+    return sendJson2(res, 200, m ? { from: m.from, to: m.to } : {});
   }
   if (path === "/api/ba/studio" && req.method === "POST") {
     const b = await readJson(req);
